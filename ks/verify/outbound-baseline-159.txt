@@ -40,3 +40,9 @@ suffix pages.dev
 suffix gitlab.io
 suffix publicsuffix.org
 suffix example.com
+# TLS Encrypted Client Hello outer SNI of Cloudflare-hosted hosts in this list (ublockorigin.pages.dev,
+# malware-filter.pages.dev): their DNS HTTPS record carries an ECH config with public_name cloudflare-ech.com. Every
+# ClientHello of both builds carries the ECH extension (GREASE when no config yet); when the HTTPS record is resolved
+# before the connection, the outer SNI is cloudflare-ech.com (same Cloudflare IP, no DNS lookup of that name).
+# 2026-12-11 A/B on the VM: official 159 1 of 7 cold starts, self-built 159 1 of 5 (evidence p1b/outbound-official-159/).
+host cloudflare-ech.com
