@@ -6,7 +6,11 @@ OFF=$1; SELF=$2; W=${3:-$(mktemp -d)}
 mkdir -p "$W"
 # never `unzip` a container-built zip on the host: it may carry symlinks / absolute / ../ members
 SAFE=$(dirname "$0")/safe-unzip.py
-[ -f "$W/off/camoufox-bin" ] || { rm -rf "$W/off"; python3 "$SAFE" "$OFF" "$W/off" || exit 1; }
+# the unpacked official is cached in $W/off, keyed by the zip it came from: a new upstream version (another zip)
+# must never be compared against the previous version's unpacked official
+STAMP="$(realpath "$OFF") $(stat -c %s-%Y "$OFF")"
+[ -f "$W/off/camoufox-bin" ] && [ "$(cat "$W/off.src" 2>/dev/null)" = "$STAMP" ] ||
+  { rm -rf "${W:?}/off" "${W:?}/off.src"; python3 "$SAFE" "$OFF" "$W/off" || exit 1; echo "$STAMP" > "$W/off.src"; }
 [ -f "$W/self/camoufox-bin" ] || { rm -rf "$W/self"; python3 "$SAFE" "$SELF" "$W/self" || exit 1; }
 echo "## (a) required files in self-built bundle"
 for f in camoufox-bin properties.json fontconfig; do
