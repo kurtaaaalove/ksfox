@@ -40,6 +40,6 @@ exec $SUDO systemd-run --unit="$UNIT" --collect "${WAIT[@]}" "${LOGWAIT[@]}" --d
     --bind=$W/ccache:/work/ccache --bind=$W/dist:/work/dist \
     --bind-ro=$REPO:/src --bind-ro=$REPO/ks/container:/opt/ks \
     --user=builder --chdir=/work/camoufox --setenv=HOME=/home/builder \
-    --setenv=KS_JOBS="$(cat $B/state/jobs 2>/dev/null || echo 12)" --setenv=KS_TAG="${KS_TAG:-v156.0.1-beta.36}" \
+    --setenv=KS_JOBS="$(cat $B/state/jobs 2>/dev/null || echo 12)" --setenv=KS_TAG="${KS_TAG:-$(cat "$REPO/ks/upstream-tag")}" \
     --setenv=MOZ_BUILD_DATE="${KS_BUILD_DATE:-}" --setenv=KS_TARGET="$KS_TARGET" \
     "${CMD[@]}"

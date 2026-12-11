@@ -10,7 +10,7 @@
 #   CFCMD='cd /work/camoufox/camoufox-<ver>-<rel> && sed -i ... path' ks/container/cfrun shell
 set -euo pipefail
 B=${B:-/home/kurt/camoufox-build}; REPO=${REPO:-$(cd "$(dirname "$0")/.." && pwd)}
-CFRUN=${CFRUN:-$B/bin/cfrun}; export KS_TAG=${KS_TAG:-v156.0.1-beta.36}
+CFRUN=${CFRUN:-$B/bin/cfrun}; export KS_TAG=${KS_TAG:-$(cat "$REPO/ks/upstream-tag")}
 cd "$REPO"
 # v156: patches/ + the Firefox tree at the repo root; v158+: under browser/
 BD=.; [ -d browser/patches ] && BD=browser

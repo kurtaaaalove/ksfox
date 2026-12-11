@@ -25,7 +25,7 @@ B=${B:-/home/kurt/camoufox-build}; REPO=$(cd "$(dirname "$0")/.." && pwd); KV=$R
 # v156: patches/ at the repo root; v158+: browser/patches/
 PK=$REPO/patches/ks; [ -d "$REPO/browser/patches" ] && PK=$REPO/browser/patches/ks
 CFRUN=${CFRUN:-$B/bin/cfrun}; VM=${KS_VM:-crawler}; HELPER=${KS_HELPER:-$HOME/bin/camofox-ks01-self}
-export KS_TAG=${KS_TAG:-v156.0.1-beta.36}; VR=${KS_TAG#v}; V=${VR%-*}; R=${VR#*-}
+export KS_TAG=${KS_TAG:-$(cat "$REPO/ks/upstream-tag")}; VR=${KS_TAG#v}; V=${VR%-*}; R=${VR#*-}
 OFFZIP=${KS_OFFICIAL_ZIP:-$B/official/camoufox-$VR-lin.x86_64.zip}
 BASELINE=${KS_OUTBOUND_BASELINE:-$KV/outbound-baseline-${V%%.*}.txt}
 PROBE_SECS=${KS_PROBE_SECS:-180}

@@ -23,7 +23,7 @@ case "$KT,$KA" in linux,x86_64|linux,arm64|macos,arm64|macos,x86_64) ;; *) echo 
 # MOZBUILD_STATE_PATH is NOT exported: mach records it in MOZ_CONFIGURE_OPTIONS (about:buildconfig) and the
 # official build does not set it; the default (~/.mozbuild -> /work/mozbuild) is the same directory.
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-6}
-TAG=${KS_TAG:-v156.0.1-beta.36}
+TAG=${KS_TAG:?KS_TAG unset: cfrun passes the tag from ks/upstream-tag}
 J=${KS_JOBS:-12}
 ts(){ echo "@@KS $(date '+%F %T') [$1] $2"; }
 cd /work/camoufox
