@@ -134,6 +134,14 @@ python3 ks/verify/outbound-check.py <evidence>/official-$VR.pcap <evidence>/offi
 #    ks/verify/outbound-baseline-<major>.txt (the pipeline picks the file by Firefox major version)
 ```
 
+Probe the official at least 3 times (labels `official-$VR-a/b/c`), not once. Some destinations only show up on some
+cold starts: with v159 the outer SNI `cloudflare-ech.com` (TLS Encrypted Client Hello public name of the Cloudflare
+Pages hosts uBO fetches its lists from) was absent from the first official probe, then failed the candidate's first
+pipeline run; an alternating A/B afterwards showed it in 1 of 7 official and 1 of 5 self-built cold starts. When the
+candidate fails on a name the official probes did not show, rerun official and candidate alternately before deciding
+which side it comes from (the per-connection SNI/ECH dump used for that is in the 2026-12-11 evidence as
+`p1b/tools/sni-per-conn.py`).
+
 ## 7. What changed with v159 (first upgrade across the `browser/` move, 2026-12-11)
 
 - `make dir` now also downloads Mozilla's PGO profile for the Firefox version (Taskcluster artifact, sha256 pinned in
