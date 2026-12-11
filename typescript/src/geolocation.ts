@@ -1,7 +1,7 @@
 /**
  * Helpers to fetch geolocation, timezone, and locale data given an IP.
  *
- * TypeScript twin of pythonlib/camoufox/geolocation.py. The on-disk layout
+ * TypeScript twin of python/src/camoufox/geolocation.py. The on-disk layout
  * (geoip/mmdb/<name>-<ipver>.mmdb and geoip/config.yml under the camoufox
  * cache dir) is the Python package's, so both launchers share one database.
  */
@@ -12,7 +12,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { NotInstalledGeoIPExtra, UnknownIPLocation } from "./exceptions.js";
 import { validateIP } from "./ip.js";
 import { Geolocation, SELECTOR } from "./locales.js";
-import { INSTALL_DIR, LOCAL_DATA } from "./paths.js";
+import { INSTALL_DIR, loadDataFile } from "./paths.js";
 import { loadWarnings, warn } from "./warnings.js";
 
 export const GEOIP_DIR: string = path.join(INSTALL_DIR, "geoip");
@@ -21,12 +21,12 @@ export const GEOIP_CONFIG: string = path.join(GEOIP_DIR, "config.yml");
 
 /** A database whose data was built longer ago than this is refreshed. The
  * default source publishes weekly, so a week and a day catches every release. */
-export const UPDATE_DAYS = 8;
+const UPDATE_DAYS = 8;
 /** ...but at most once a day, so a source that stops publishing costs one
  * download a day rather than one per launch. */
-export const RECHECK_DAYS = 1;
+const RECHECK_DAYS = 1;
 /** A freshly downloaded build older than this means its source is frozen. */
-export const FROZEN_DAYS = 30;
+const FROZEN_DAYS = 30;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -67,9 +67,9 @@ export function allowGeoip(): boolean {
  */
 export const geoipDeps = {
 	async openDatabase(mmdbPath: string): Promise<MmdbReader> {
-		const maxmind = (await import("maxmind")).default;
+		const { Reader } = await import("maxmind");
 		const buffer = fs.readFileSync(mmdbPath);
-		return new maxmind.Reader<any>(buffer);
+		return new Reader(buffer);
 	},
 	downloadMmdb: (source?: string) =>
 		downloadMmdb(source, undefined, source === undefined),
@@ -94,11 +94,8 @@ function findIn(data: any, key: string): any {
 /**
  * Load GeoIP repos and default name from repos.yml.
  */
-function loadGeoipRepos(): [GeoIPRepo[], string] {
-	const data =
-		(parseYaml(
-			fs.readFileSync(path.join(LOCAL_DATA, "repos.yml"), "utf-8"),
-		) as Record<string, any>) ?? {};
+export function loadGeoipRepos(): [GeoIPRepo[], string] {
+	const data = loadDataFile("repos.yml");
 	const geoipRepos: GeoIPRepo[] = data.geoip ?? [];
 	const defaultName: string = data.default?.geoip ?? "GeoIP AIO by daijro";
 	return [geoipRepos, defaultName];
@@ -159,8 +156,9 @@ export function warnIfDeprecated(config: GeoIPRepo): void {
 /**
  * Load the active GeoIP config from disk, falling back to the repos.yml default.
  *
- * A saved deprecated source that the user did not pick explicitly (every
- * cache written before the default changed) resolves to the default.
+ * A saved source the user did not pick explicitly resolves to the default
+ * when it is deprecated (every cache written before the default changed) or
+ * no longer in repos.yml. One picked explicitly and gone throws.
  */
 export function loadGeoipConfig(): GeoIPRepo {
 	if (fs.existsSync(GEOIP_CONFIG)) {
@@ -169,12 +167,12 @@ export function loadGeoipConfig(): GeoIPRepo {
 				string,
 				any
 			>) ?? {};
-		let config: GeoIPRepo;
-		try {
-			config = getGeoipConfigByName(saved.name);
-		} catch {
-			return saved as GeoIPRepo;
-		}
+		const known = loadGeoipRepos()[0].map((r) => (r.name ?? "").toLowerCase());
+		const name =
+			saved.explicit || known.includes(String(saved.name ?? "").toLowerCase())
+				? saved.name
+				: undefined;
+		const config = getGeoipConfigByName(name);
 		if (config.deprecated && !saved.explicit) {
 			return getGeoipConfigByName(undefined);
 		}

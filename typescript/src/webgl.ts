@@ -1,25 +1,21 @@
 /**
- * WebGL identities, drawn from the Firefox devices fpgen has recorded.
- *
- * TypeScript twin of pythonlib/camoufox/webgl.py. Everything a page can read
- * from WebGL -- vendor, renderer, context attributes, extensions, parameters
- * and shader precisions, for WebGL1 and WebGL2 -- comes from one recorded
- * device. fpgen's `webgl` node is conditioned on the GPU, and `webgl2` on the
- * GPU and the `webgl` chosen for it, so a WebGL2 limit never contradicts its
- * WebGL1 counterpart.
- *
- * Every draw takes one seeded PyRandom, in a fixed order (GPU, then webgl,
- * then webgl2), so a seeded identity presents the same device in both
- * launchers.
+ * WebGL identities from the Firefox devices fpgen recorded, the twin of webgl.py.
+ * One device supplies every WebGL1 and WebGL2 value, so the two never disagree,
+ * and the draws run in a fixed order so a seed gives the same device in both.
  */
-import { gpuFitsMachine, gpuFitsOs } from "./coherence.js";
+
+import {
+	lookupPossibilities,
+	type TraceResult,
+	traceWithEvidence,
+} from "fpgen-js";
+import { Random, type Seed } from "python-random";
+import { gpuFitsCpu, gpuFitsMachine, gpuFitsOs } from "./coherence.js";
 import {
 	FPGEN_OS,
 	gpuScreenIsPlausible,
 	isSoftwareRenderer,
 } from "./fingerprints.js";
-import { type TraceResult, traceWithEvidence } from "./fpgen/trace.js";
-import { lookupPossibilities } from "./fpgen/utils.js";
 import {
 	comparePyStr,
 	KeyError,
@@ -27,9 +23,9 @@ import {
 	parsePyJson,
 	pyStr,
 	pyStrRepr,
+	pyTruthy,
 	ValueError,
 } from "./pycompat.js";
-import { PyRandom, type PySeed } from "./pyrandom.js";
 
 export type TargetOS = "win" | "mac" | "lin";
 
@@ -44,6 +40,8 @@ export interface WebGLData {
 // Extensions a release Firefox never exposes (draft extensions behind
 // webgl.enable-draft-extensions, or mobile-only): fpgen's corpus carries some
 // of them, and a spoofed list that names one is a tell on its own.
+// EXT_texture_norm16 left draft in Firefox 159; where it is exposed,
+// TEXTURE_NORM16 adds it back.
 const NEVER_EXPOSED_EXTENSIONS: ReadonlySet<string> = new Set([
 	"WEBGL_multi_draw",
 	"WEBGL_clip_cull_distance",
@@ -57,6 +55,44 @@ const NEVER_EXPOSED_EXTENSIONS: ReadonlySet<string> = new Set([
 const HOST_DEPENDENT_EXTENSIONS: ReadonlySet<string> = new Set([
 	"OVR_multiview2",
 ]);
+
+// Extensions the claimed OS's backend exposes on every GPU in Firefox 156,
+// which fpgen's Firefox 146 records lack. ANGLE sets depthClampEXT
+// unconditionally on D3D11 (renderer11_utils.cpp); 146's ANGLE did not.
+const BACKEND_EXTENSIONS: Readonly<Record<string, readonly string[]>> = {
+	win: ["EXT_depth_clamp"],
+};
+
+// Firefox 158 (bug 1854003) exposes EXT_polygon_offset_clamp wherever the GL
+// backend clamps polygon offsets: ANGLE's D3D11 backend from feature level 10_0,
+// which WebGL2 needs, and Linux desktop GL drivers (ARB_polygon_offset_clamp,
+// core in GL 4.6), whose recordings have EXT_depth_clamp. macOS release builds
+// run WebGL on CGL's GL 4.1, which lacks it.
+const POLYGON_OFFSET_CLAMP = "EXT_polygon_offset_clamp";
+
+// Firefox 159 (bug 1735401) exposes EXT_texture_norm16 on WebGL2 wherever the
+// GL has 16-bit normalized textures, core in desktop GL 3.1: every WebGL2
+// context on macOS (CGL's GL 4.1) and x86_64 Linux (desktop GL). On Windows,
+// ANGLE derives it from 16-bit normalized format support (Caps.cpp
+// DetermineTextureNorm16Support), which D3D11 feature level 10_0, the minimum
+// for WebGL2, requires: stock 159.0 on a GeForce GTX 980 (ANGLE D3D11) lists it
+// on WebGL2 and not WebGL1.
+const TEXTURE_NORM16 = "EXT_texture_norm16";
+const TEXTURE_NORM16_OSES: ReadonlySet<string> = new Set(["mac", "lin", "win"]);
+
+// Firefox 159 adds EXT_clip_control (core in GL 4.5) and
+// EXT_texture_mirror_clamp_to_edge (core in GL 4.4) to WebGL1 and WebGL2. ANGLE's
+// D3D11 backend sets clipControlEXT from feature level 10_0, which WebGL2 needs,
+// and textureMirrorClampToEdgeEXT on every device (renderer11_utils.cpp). Linux
+// desktop GL drivers, whose recordings have EXT_depth_clamp, expose both. CGL's
+// GL 4.1 on macOS has neither.
+const CLIP_CONTROL = "EXT_clip_control";
+const TEXTURE_MIRROR_CLAMP_TO_EDGE = "EXT_texture_mirror_clamp_to_edge";
+
+// Firefox 159 caps this at 64 KiB (WebGL2ContextState.cpp, kMaxUniformBlockSize);
+// fpgen recorded the drivers' own limit, up to 4 GiB.
+const MAX_UNIFORM_BLOCK_SIZE = "35376";
+const MAX_UNIFORM_BLOCK_SIZE_CAP = 64 * 1024;
 
 // What Firefox reports under privacy.resistFingerprinting, which a Camoufox
 // identity otherwise does not present.
@@ -110,7 +146,7 @@ function trace(
 	return results;
 }
 
-function choose(rng: PyRandom, results: readonly TraceResult[]): TraceResult {
+function choose(rng: Random, results: readonly TraceResult[]): TraceResult {
 	return rng.choices(results, {
 		weights: results.map((result) => result.probability),
 	})[0];
@@ -129,17 +165,45 @@ export function firefoxGpus(targetOs: string): Array<[string, string]> {
 	]);
 }
 
+/** The extensions the shipped Firefox adds on this device's backend. */
+function backendExtensions(
+	targetOs: string,
+	webgl: Record<string, any>,
+	hasWebgl2: boolean,
+): readonly string[] {
+	const extensions = [...(BACKEND_EXTENSIONS[targetOs] ?? [])];
+	const desktopGl =
+		targetOs === "lin" &&
+		(webgl.supportedExtensions as string[]).includes("EXT_depth_clamp");
+	if ((targetOs === "win" && hasWebgl2) || desktopGl) {
+		extensions.push(POLYGON_OFFSET_CLAMP, CLIP_CONTROL);
+	}
+	if (targetOs === "win" || desktopGl) {
+		extensions.push(TEXTURE_MIRROR_CLAMP_TO_EDGE);
+	}
+	return extensions;
+}
+
 function contextConfig(
 	prefix: string,
 	webgl: Record<string, any>,
 	targetOs: string,
+	backend: readonly string[],
 ): Record<string, any> {
 	const blocked = filteredExtensions(targetOs);
+	const extensions = (webgl.supportedExtensions as string[]).filter(
+		(extension) => !blocked.has(extension),
+	);
+	for (const extension of backend) {
+		if (extensions.includes(extension)) continue;
+		// Firefox lists them in WebGLExtensionID order: alphabetical, ignoring case.
+		const at = extensions.findIndex(
+			(other) => other.toLowerCase() > extension.toLowerCase(),
+		);
+		extensions.splice(at === -1 ? extensions.length : at, 0, extension);
+	}
 	return {
-		[`${prefix}:contextAttributes`]: webgl.contextAttributes,
-		[`${prefix}:supportedExtensions`]: (
-			webgl.supportedExtensions as string[]
-		).filter((extension) => !blocked.has(extension)),
+		[`${prefix}:supportedExtensions`]: extensions,
 		[`${prefix}:parameters`]: Object.fromEntries(
 			Object.entries(webgl.params as Record<string, any>).map(
 				([pname, param]) => [pname, param.value],
@@ -171,14 +235,38 @@ export function toConfig(
 	const hasWebgl2 = Array.isArray(webgl2)
 		? webgl2.length > 0
 		: Object.keys(webgl2 ?? {}).length > 0;
+	const backend = backendExtensions(targetOs, webgl, hasWebgl2);
 	const config: Record<string, any> = {
 		"webGl:vendor": webgl.vendor,
 		"webGl:renderer": webgl.renderer,
-		...contextConfig("webGl", webgl, targetOs),
+		...contextConfig("webGl", webgl, targetOs, backend),
 		webGl2Enabled: hasWebgl2,
 	};
-	if (hasWebgl2)
-		Object.assign(config, contextConfig("webGl2", webgl2, targetOs));
+	if (hasWebgl2) {
+		const webgl2Backend = TEXTURE_NORM16_OSES.has(targetOs)
+			? [...backend, TEXTURE_NORM16]
+			: backend;
+		Object.assign(
+			config,
+			contextConfig("webGl2", webgl2, targetOs, webgl2Backend),
+		);
+		// Firefox 156 creates WebGL1 on the same GL profile as WebGL2, so every
+		// parameter both report is one driver value (the line width range, the
+		// point size range...). 146 forced WebGL1 onto a compatibility profile,
+		// and fpgen recorded that profile's values. Only the version strings
+		// differ between the two.
+		const webgl1Parameters = config["webGl:parameters"];
+		for (const [key, value] of Object.entries(config["webGl2:parameters"])) {
+			if (key in webgl1Parameters && typeof value !== "string")
+				webgl1Parameters[key] = value;
+		}
+		const parameters = config["webGl2:parameters"];
+		if (MAX_UNIFORM_BLOCK_SIZE in parameters)
+			parameters[MAX_UNIFORM_BLOCK_SIZE] = Math.min(
+				parameters[MAX_UNIFORM_BLOCK_SIZE],
+				MAX_UNIFORM_BLOCK_SIZE_CAP,
+			);
+	}
 	// The values are the trace's cached objects; the caller gets its own copy.
 	return parsePyJson(orjsonDumps(config, false));
 }
@@ -186,7 +274,7 @@ export function toConfig(
 function webglConfig(
 	targetOs: string,
 	gpuText: string,
-	rng: PyRandom,
+	rng: Random,
 ): WebGLData {
 	const gpuPin = pin("gpu", gpuText);
 	const webgl = choose(rng, trace("webgl", targetOs, [gpuPin]));
@@ -208,7 +296,7 @@ export function webglForGpu(
 	targetOs: string,
 	vendor: string,
 	renderer: string,
-	seed?: PySeed,
+	seed?: Seed,
 ): WebGLData {
 	const gpus = firefoxGpus(targetOs);
 	if (!gpus.some(([v, r]) => v === vendor && r === renderer)) {
@@ -223,8 +311,16 @@ export function webglForGpu(
 	return webglConfig(
 		targetOs,
 		orjsonDumps({ vendor, renderer }, false),
-		new PyRandom(seed),
+		new Random(seed),
 	);
+}
+
+/** The claimed CPU's [cpu:arch, cpu:manufacturer] (webgl._cpu_pair). */
+function cpuPair(
+	cpu: Record<string, any> | null | undefined,
+): [unknown, unknown] {
+	const c = cpu ?? {};
+	return [c["cpu:arch"] ?? null, c["cpu:manufacturer"] ?? null];
 }
 
 /**
@@ -234,7 +330,9 @@ export function webglForGpu(
  * Only GPUs the rest of the identity can stand beside are drawn: never a
  * software rasteriser, a GPU the OS cannot report, the resistFingerprinting
  * mask, a discrete GPU behind a netbook panel, or an Intel Mac GPU beside
- * cores or a panel no Intel Mac has. The screen is left alone:
+ * cores or a panel no Intel Mac has, or a GPU the claimed CPU cannot sit
+ * beside (cpu: cpu:arch and cpu:manufacturer, coherence.gpuFitsCpu). The
+ * screen is left alone:
  * it has already been reconciled with the real display and the window (#499).
  *
  * @throws ValueError when no recorded GPU fits.
@@ -243,22 +341,57 @@ export function sampleWebglForScreen(
 	targetOs: string,
 	width?: number | null,
 	height?: number | null,
-	seed?: PySeed,
+	seed?: Seed,
 	cores?: number | null,
+	cpu?: Record<string, any> | null,
 ): WebGLData {
-	const candidates = trace("gpu", targetOs).filter(
-		(result) =>
-			!isSoftwareRenderer(result.value.renderer) &&
-			result.value.renderer !== RFP_RENDERER &&
-			gpuFitsOs(result.value.renderer, targetOs) &&
-			gpuFitsMachine(result.value.renderer, targetOs, cores, width, height) &&
-			gpuScreenIsPlausible(result.value.renderer, width, height),
-	);
+	const [arch, maker] = cpuPair(cpu);
+	const fits = (
+		result: ReturnType<typeof trace>[number],
+		software: boolean,
+	): boolean =>
+		isSoftwareRenderer(result.value.renderer) === software &&
+		result.value.renderer !== RFP_RENDERER &&
+		gpuFitsOs(result.value.renderer, targetOs) &&
+		gpuFitsMachine(result.value.renderer, targetOs, cores, width, height) &&
+		gpuScreenIsPlausible(result.value.renderer, width, height) &&
+		gpuFitsCpu(result.value.renderer, targetOs, arch, maker);
+	let candidates = trace("gpu", targetOs).filter((r) => fits(r, false));
+	// Beside some CPUs fpgen records no hardware GPU at all: an ARM CPU in
+	// Firefox on Linux reports only llvmpipe. Such an identity draws what that
+	// population reports rather than nothing; any other draw still skips it.
+	if (
+		!candidates.length &&
+		cpu &&
+		Object.keys(cpu).length &&
+		!trace("gpu", targetOs).some(
+			(r) =>
+				!isSoftwareRenderer(r.value.renderer) &&
+				gpuFitsCpu(r.value.renderer, targetOs, arch, maker),
+		)
+	) {
+		candidates = trace("gpu", targetOs).filter((r) => fits(r, true));
+	}
 	if (!candidates.length) {
+		if (
+			cpu &&
+			Object.keys(cpu).length &&
+			!trace("gpu", targetOs).some((r) =>
+				gpuFitsCpu(r.value.renderer, targetOs, arch, maker),
+			)
+		) {
+			throw new ValueError(
+				`No GPU fpgen has recorded from Firefox on ${targetOs} sits beside a ` +
+					`${[maker, arch]
+						.filter((v) => pyTruthy(v))
+						.map(pyStr)
+						.join(" ")} CPU`,
+			);
+		}
 		throw new ValueError(
 			`No recorded ${targetOs} GPU fits a ${pyStr(width)}x${pyStr(height)} screen`,
 		);
 	}
-	const rng = new PyRandom(seed);
+	const rng = new Random(seed);
 	return webglConfig(targetOs, choose(rng, candidates).text, rng);
 }

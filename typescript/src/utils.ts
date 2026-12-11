@@ -1,22 +1,14 @@
 /**
- * Launch-option assembly: turns Camoufox's high-level options into the
- * Playwright Firefox launch options plus the CAMOU_CONFIG environment.
- *
- * TypeScript twin of pythonlib/camoufox/utils.py. `launchOptions()` must
- * produce what Python's `launch_options()` produces for the same inputs; the
- * goldens in tests/fixtures/launch (scripts/golden/launch_golden.py) hold it
- * to that.
- *
- * Every collaborator is reached through `utilsDeps`, the counterpart of the
- * module globals the Python tests monkeypatch (`utils.generate_fingerprint`,
- * `utils._stock_profile_disk_capacity_kb`, ...). Production code never
- * touches it.
+ * Launch-option assembly, the twin of utils.py: launchOptions() must return what
+ * launch_options() does (tests/launch-golden.test.ts). `utilsDeps` holds what the
+ * Python tests monkeypatch.
  */
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { inspect } from "node:util";
+import { ensureModel } from "fpgen-js";
 import { UAParser } from "ua-parser-js";
 import { addDefaultAddons, confirmPaths, type DefaultAddon } from "./addons.js";
 import * as coherence from "./coherence.js";
@@ -26,15 +18,17 @@ import {
 	InvalidOS,
 	InvalidPropertyType,
 	NonFirefoxFingerprint,
+	UnknownIPLocation,
 } from "./exceptions.js";
 import {
-	audioSeedFromIdentity,
 	clampScreenToDisplay,
 	clampWindowDimensions,
 	clampWindowPosition,
+	drawVoiceConfig,
+	dropAudioSeed,
 	fixHardwareConcurrency,
 	fixNavigatorArch,
-	fixScreenNoTaskbar,
+	followBaselineProtection,
 	fromFpgen,
 	fromPreset,
 	generateFingerprint,
@@ -43,59 +37,139 @@ import {
 	getRandomPreset,
 	identitySalt,
 	identitySeed,
+	loadOsFonts,
 	raiseScreenToModernFloor,
 	Screen,
+	setCpuDefault,
 	setMediaDevicesDefaults,
+	targetOsFromPlatform,
 	WINDOWS_11_MARKER_FONTS,
 } from "./fingerprints.js";
-import { ensureModel } from "./fpgen/index.js";
 import { geoipAllowed, getGeolocation } from "./geolocation.js";
+import { GPU_PREFS, GpuDisplay, proveGpu, selectGpu } from "./gpudisplay.js";
+import {
+	addCanvasPlaceholder,
+	type Gpu,
+	hasCanvasPlaceholder,
+	hostGpu,
+	setWebgpu,
+} from "./host_rendering.js";
+import { type HumanizeSetting, normalize } from "./humanize.js";
 import {
 	type ProxyConfig,
 	ProxyHelper,
+	proxyAuthEnv,
+	proxyAuthInitScript,
 	publicIP,
+	publicIPv6,
+	socks5Auth,
 	validIPv4,
 	validIPv6,
 } from "./ip.js";
 import { handleLocales } from "./locales.js";
+import { INSTALL_DIR, LAUNCHER_CONSTANTS, OS_NAME } from "./paths.js";
 import {
+	buildFile,
 	effectiveVersionMin,
 	ensureBrowserProfileDir,
 	ensureCamoufoxInstalled,
 	getPath,
-	INSTALL_DIR,
 	installedVerStr,
-	LOCAL_DATA,
 	launchPath,
-	OS_NAME,
 	resolvedPlaywrightVersionStr,
+	selectedLaunchPath,
 	Version,
+	warnIfPackageOutdated,
 } from "./pkgman.js";
 import {
+	comparePyStr,
 	formatPyFloatRepr,
+	isPlainObject,
 	isPyError,
 	orjsonDumps,
 	PyFloat,
 	pyRepr,
 	pyStr,
+	pyTruthy,
+	pyTypeName,
 	ValueError,
 } from "./pycompat.js";
-import type { VirtualDisplay } from "./virtdisplay.js";
-import { FallbackWarning, LeakWarning, warn } from "./warnings.js";
-import { sampleWebglForScreen, webglForGpu } from "./webgl.js";
+import { VirtualDisplay } from "./virtdisplay.js";
+import {
+	FallbackWarning,
+	LeakWarning,
+	loadWarnings,
+	warn,
+} from "./warnings.js";
+import { firefoxGpus, sampleWebglForScreen, webglForGpu } from "./webgl.js";
 
-export type ListOrString = string | string[];
+type ListOrString = string | string[];
+export function savedPref(
+	profileDir: string | undefined,
+	pref: string,
+): unknown {
+	if (!profileDir) return undefined;
+	let text: string;
+	try {
+		text = fs.readFileSync(path.join(profileDir, "prefs.js"), "utf-8");
+	} catch {
+		return undefined;
+	}
+	const escaped = pref.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const m = new RegExp(`user_pref\\("${escaped}",\\s*(.+?)\\);`).exec(text);
+	if (!m) return undefined;
+	try {
+		return JSON.parse(m[1]);
+	} catch {
+		return m[1];
+	}
+}
+
+/** Write a toggle only when on, or to clear a persistent non-stock value. */
+export function setTogglePref(
+	prefs: Record<string, unknown>,
+	pref: string,
+	on: boolean,
+	stock: unknown,
+	toggled: unknown,
+	profileDir: string | undefined,
+): void {
+	if (on) {
+		prefs[pref] ??= toggled;
+		return;
+	}
+	const saved = savedPref(profileDir, pref);
+	if (saved !== undefined && saved !== stock) prefs[pref] ??= stock;
+}
+
 export type TargetOS = "mac" | "win" | "lin";
-export type EnvVars = Record<string, string | number | boolean>;
+type EnvVars = Record<string, string | number | boolean>;
+
+/** The OS names Camoufox takes, by target_os key. */
+const OS_NAMES = { win: "windows", mac: "macos", lin: "linux" } as const;
+export type OsName = (typeof OS_NAMES)[TargetOS];
 
 // Camoufox preferences to cache previous pages and requests
-export const CACHE_PREFS: Record<string, any> = {
-	"browser.sessionhistory.max_entries": 10,
-	"browser.sessionhistory.max_total_viewers": -1,
-	"browser.cache.memory.enable": true,
-	"browser.cache.disk_cache_ssl": true,
-	"browser.cache.disk.smart_size.enabled": true,
-};
+export const CACHE_PREFS: Record<string, any> = LAUNCHER_CONSTANTS.cachePrefs;
+
+// Prefs whose Firefox default differs between the Windows and Linux builds and
+// that a page or the user can observe, at the Windows default (see
+// WINDOWS_BEHAVIOUR_PREFS in the Python launcher for each one's reason).
+export const WINDOWS_BEHAVIOUR_PREFS: Record<string, any> =
+	LAUNCHER_CONSTANTS.windowsBehaviourPrefs;
+
+/** Monitor pixels per CSS pixel of the window at the scale it renders at.
+ * Linux reports the monitor in pixels at scale 1. On Windows and macOS the
+ * host's own scaling is already in the bounds and is not known here, so 1. */
+function physicalScale(
+	config: Record<string, any>,
+	prefs: Record<string, any> = {},
+): number {
+	if (utilsDeps.osName() !== "lin") return 1;
+	// -1 is Firefox's "the system's".
+	const pref = Number(prefs["layout.css.devPixelsPerPx"] ?? -1);
+	return pref > 0 ? pref : Number(config["window.devicePixelRatio"] || 1);
+}
 
 /** The host OS in fonts.json / target_os terms ('mac', 'win', 'lin'). */
 function hostOsKey(): TargetOS | null {
@@ -112,8 +186,7 @@ function hostOsKey(): TargetOS | null {
 // QuotaManager::GetGroupLimitForLimit() reports min(that / 5, 10 GiB) to the
 // page -- so any disk of 100 GB or more reads back as exactly 10 GiB, and a
 // smaller one as its own capacity / 10.
-export const QUOTA_FIXED_LIMIT_PREF =
-	"dom.quotaManager.temporaryStorage.fixedLimit";
+const QUOTA_FIXED_LIMIT_PREF = "dom.quotaManager.temporaryStorage.fixedLimit";
 // The pref is a signed 32-bit int in KB. Any value above 50 GiB already reports
 // the 10 GiB group cap, so clamping a multi-terabyte disk changes nothing a page
 // can see.
@@ -195,6 +268,7 @@ export const utilsDeps = {
 	resolvedPlaywrightVersionStr,
 	getPath,
 	launchPath,
+	selectedLaunchPath,
 	identitySalt,
 	identitySeed,
 	generateFingerprint: async (
@@ -209,15 +283,22 @@ export const utilsDeps = {
 	getRandomPreset,
 	fixNavigatorArch,
 	fixHardwareConcurrency,
-	fixScreenNoTaskbar,
+	followBaselineProtection,
 	clampScreenToDisplay,
 	clampWindowDimensions,
 	clampWindowPosition,
 	raiseScreenToModernFloor,
 	generateRandomFontSubset,
 	generateRandomVoiceSubset,
+	drawVoiceConfig,
 	setMediaDevicesDefaults,
+	hostGpu,
+	selectGpu,
 	// The WebGL draws read fpgen's model, fetched on first use like Python's.
+	firefoxGpus: async (targetOs: string) => {
+		await ensureModel();
+		return firefoxGpus(targetOs);
+	},
 	webglForGpu: async (...args: Parameters<typeof webglForGpu>) => {
 		await ensureModel();
 		return webglForGpu(...args);
@@ -229,31 +310,17 @@ export const utilsDeps = {
 		return sampleWebglForScreen(...args);
 	},
 	publicIp: publicIP,
+	publicIpv6: publicIPv6,
 	getGeolocation,
 	validateConfig: (config: Record<string, any>, p?: string | null) =>
 		validateConfig(config, p),
 	getEnvVars: (config: Record<string, any>, uaOs: string, p?: string | null) =>
 		getEnvVars(config, uaOs, p),
-	findInstalledVersion: async (spec: string): Promise<string | null> =>
-		(await import("./multiversion.js")).findInstalledVersion(spec) ?? null,
 };
 
 /*
  * Python-compatible serialisation helpers
  */
-
-/** type(value).__name__ for a JSON-ish value. */
-export function pyTypeName(value: unknown): string {
-	if (value === null || value === undefined) return "NoneType";
-	if (typeof value === "boolean") return "bool";
-	if (value instanceof PyFloat) return "float";
-	if (typeof value === "number")
-		return Number.isInteger(value) ? "int" : "float";
-	if (typeof value === "bigint") return "int";
-	if (typeof value === "string") return "str";
-	if (Array.isArray(value)) return "list";
-	return "dict";
-}
 
 /**
  * json.dumps(value, ensure_ascii=True, separators=(',', ':')): compact, every
@@ -325,7 +392,7 @@ function chunkCodePoints(s: string, size: number): string[] {
  * browser bundle: the bundle is commonly baked into an image as root and run
  * as a non-root user, so it is read-only at launch time.
  */
-export function generateFontconfig(
+function generateFontconfig(
 	fontconfigPath: string,
 	executablePath?: string | null,
 	osDir?: string | null,
@@ -342,8 +409,8 @@ export function generateFontconfig(
 	// the allowlist for direct lookups, but still candidates for glyph fallback.
 	//
 	// The bundle stores each face ONCE, in a directory named for the set of
-	// OSes that use it (L, M, W, LM, LW, MW, LMW) -- see bundle/fonts/groups.json
-	// and scripts/gen-font-groups.py. An OS reads the groups its letter appears
+	// OSes that use it (L, M, W, LM, LW, MW, LMW) -- see browser/bundle/fonts/groups.json
+	// and browser/scripts/gen-font-groups.py. An OS reads the groups its letter appears
 	// in, so nothing has to be hidden after the fact.
 	let scanDirs: string[] = [];
 	const groupsPath = path.join(fontsDir, "groups.json");
@@ -435,7 +502,7 @@ export function warnIfExecutablePredatesPlaywright(
 }
 
 /**
- * Pass the launcher's Firefox prefs to settings/camoufox.cfg, which applies them
+ * Pass the launcher's Firefox prefs to browser/settings/camoufox.cfg, which applies them
  * at STARTUP (CAMOU_PREFS_1..N, chunked like CAMOU_CONFIG).
  *
  * Playwright's non-persistent launch writes no user.js: firefoxUserPrefs only
@@ -536,22 +603,9 @@ interface PropertyEntry {
 function loadProperties(
 	executablePath?: string | null,
 ): Record<string, PropertyEntry> {
-	let propFile: string;
-	if (executablePath) {
-		propFile = path.join(path.dirname(executablePath), "properties.json");
-		if (!fs.existsSync(propFile)) {
-			// macOS app bundle: the binary is Contents/MacOS/camoufox, the
-			// packaged settings live in Contents/Resources/.
-			const bundled = path.join(
-				path.dirname(path.dirname(executablePath)),
-				"Resources",
-				"properties.json",
-			);
-			if (fs.existsSync(bundled)) propFile = bundled;
-		}
-	} else {
-		propFile = utilsDeps.getPath("properties.json");
-	}
+	const propFile = executablePath
+		? buildFile(executablePath, "properties.json")
+		: utilsDeps.getPath("properties.json");
 	const propDict: PropertyEntry[] = JSON.parse(
 		fs.readFileSync(propFile, "utf-8"),
 	);
@@ -572,6 +626,9 @@ export function validateConfig(
 	for (const [key, value] of Object.entries(configMap)) {
 		const entry = properties[key];
 		if (!entry) {
+			if (key === "voices:speechd") {
+				LeakWarning.warn("voices_unread");
+			}
 			utilsDeps.print(`Skipping unknown patch ${key} : ${pyStr(value)}`);
 			continue; // Property not supported by this browser version; skip silently
 		}
@@ -589,6 +646,9 @@ export function validateConfig(
 			);
 		}
 
+		if (key === "voices:speechd") {
+			validateSpeechdVoices(value);
+		}
 		if (key === "voices") {
 			validateVoices(value);
 		}
@@ -638,7 +698,7 @@ export function validateType(value: any, expectedType: string): boolean {
 // skips anything missing one of them, so a bare "Name:lang:type" string or a
 // half-filled object registers nothing -- and a voice list that registers
 // nothing leaves the host's native voices exposed (#731).
-export const VOICE_FIELDS = [
+const VOICE_FIELDS = [
 	"lang",
 	"name",
 	"voiceUri",
@@ -671,6 +731,29 @@ export function validateVoices(voices: any): void {
 			);
 		}
 	});
+}
+
+/**
+ * Validates a `voices:speechd` grid: {"languages": [[name, lang], ...],
+ * "variants": [name, ...]}, the shape MaskConfig::MSpeechdVoices() expands.
+ */
+export function validateSpeechdVoices(grid: any): void {
+	const { languages, variants } = grid ?? {};
+	const ok =
+		Array.isArray(languages) &&
+		languages.every(
+			(e: unknown) =>
+				Array.isArray(e) &&
+				e.length === 2 &&
+				e.every((x) => typeof x === "string"),
+		) &&
+		Array.isArray(variants) &&
+		variants.every((v: unknown) => typeof v === "string");
+	if (!ok) {
+		throw new InvalidPropertyType(
+			'Invalid voices:speechd: expected {"languages": [[name, lang], ...], "variants": [name, ...]}',
+		);
+	}
 }
 
 /**
@@ -717,39 +800,22 @@ export function getScreenCons(headless?: boolean): Screen | null {
 /**
  * Updates the fonts for the target OS.
  */
-export function updateFonts(
-	config: Record<string, any>,
-	targetOs: string,
-): void {
-	const fonts: string[] = JSON.parse(
-		fs.readFileSync(path.join(LOCAL_DATA, "fonts.json"), "utf-8"),
-	)[targetOs];
+function updateFonts(config: Record<string, any>, targetOs: string): void {
+	const fonts = [...loadOsFonts()[targetOs]];
 
 	// Merge with existing fonts (np.unique sorts)
 	if ("fonts" in config) {
-		config.fonts = [...new Set([...fonts, ...config.fonts])].sort(pyCompare);
+		config.fonts = [...new Set([...fonts, ...config.fonts])].sort(comparePyStr);
 	} else {
 		config.fonts = fonts;
 	}
-}
-
-/** Python's str ordering: by code point, not UTF-16 unit. */
-function pyCompare(a: string, b: string): number {
-	const ca = Array.from(a);
-	const cb = Array.from(b);
-	for (let i = 0; i < Math.min(ca.length, cb.length); i++) {
-		const d =
-			(ca[i].codePointAt(0) as number) - (cb[i].codePointAt(0) as number);
-		if (d) return d;
-	}
-	return ca.length - cb.length;
 }
 
 /**
  * Asserts that the passed fingerprint is a valid Firefox fingerprint, and
  * warns that passing one is not recommended.
  */
-export function checkCustomFingerprint(fingerprint: Record<string, any>): void {
+function checkCustomFingerprint(fingerprint: Record<string, any>): void {
 	const userAgent = fingerprint?.navigator?.userAgent || "";
 	const browserName = parseUaFamily(userAgent);
 	if (browserName !== "Firefox") {
@@ -774,6 +840,95 @@ function parseUaFamily(userAgent: string): string {
 		"Mobile Safari": "Mobile Safari",
 	};
 	return map[name] ?? name;
+}
+
+/**
+ * general.cpu_identity for the identity's CPU: 0 compute as the host, 1 Intel
+ * x86, 2 AMD x86, 3 ARM64 (every ARM64 CPU computes alike).
+ */
+export function cpuIdentityPref(config: Record<string, any>): number {
+	const arch = config["cpu:arch"] ?? null;
+	const maker = config["cpu:manufacturer"] ?? null;
+	const table: Record<string, number> = LAUNCHER_CONSTANTS.cpuIdentityPref;
+	if (arch === "arm") return table.arm;
+	if (arch !== "x86" && arch !== null) return 0;
+	const key = `x86/${pyStr(maker)}`;
+	return Object.hasOwn(table, key) ? table[key] : 0;
+}
+
+/**
+ * media.libvpx.realtime_only: Firefox builds libvpx realtime-only for Windows
+ * and Linux on ARM64 (not macOS), which changes the WebCodecs VP8/VP9 encoders'
+ * output and rejects quality-mode VP8 outright.
+ */
+export function vpxRealtimeOnly(
+	config: Record<string, any>,
+	targetOs: string,
+): boolean {
+	return (
+		config["cpu:arch"] === "arm" && (targetOs === "win" || targetOs === "lin")
+	);
+}
+
+const CPU_OS_NAMES: Record<string, string> = {
+	windows: "win",
+	macos: "mac",
+	linux: "lin",
+};
+
+/**
+ * The OSes a machine with this CPU can run, among those asked for, as
+ * utils._os_for_cpu. Throws ValueError when the CPU is malformed or none of
+ * them can. With no OS asked for, only OSes with a GPU fpgen recorded beside
+ * such a CPU are drawn: an ARM identity is a Mac, or Linux rendering with
+ * llvmpipe, until Windows-on-ARM or Linux-on-ARM GPUs are recorded.
+ */
+export async function osForCpu(
+	cpu: unknown,
+	osValue: ListOrString | null | undefined,
+): Promise<ListOrString> {
+	const asked =
+		typeof osValue === "string"
+			? [osValue]
+			: osValue?.length
+				? [...osValue]
+				: Object.keys(CPU_OS_NAMES);
+	checkValidOs(asked);
+	const errors: string[] = [];
+	const fits: string[] = [];
+	for (const name of asked) {
+		let resolved: Record<string, string>;
+		try {
+			resolved = coherence.resolveCpu(cpu, CPU_OS_NAMES[name]);
+		} catch (e) {
+			if (!(e instanceof ValueError)) throw e;
+			errors.push(e.message);
+			continue;
+		}
+		if (osValue === null || osValue === undefined) {
+			const gpus = await utilsDeps.firefoxGpus(CPU_OS_NAMES[name]);
+			if (
+				!gpus.some(([, r]) =>
+					coherence.gpuFitsCpu(
+						r,
+						CPU_OS_NAMES[name],
+						resolved["cpu:arch"],
+						resolved["cpu:manufacturer"],
+					),
+				)
+			) {
+				errors.push(`fpgen has recorded no ${name} GPU beside that CPU`);
+				continue;
+			}
+		}
+		fits.push(name);
+	}
+	if (!fits.length) {
+		throw new ValueError(
+			`cpu=${pyRepr(cpu)}: ${[...new Set(errors)].join("; ")}`,
+		);
+	}
+	return fits.length === 1 ? fits[0] : fits;
 }
 
 /**
@@ -840,10 +995,61 @@ export function isDomainSet(
 }
 
 /**
+ * Whether this host has a public IPv6 address that geolocates where the IPv4
+ * identity does. Warns when it has one that does not.
+ */
+async function keepsIPv6(
+	geoConfig: Record<string, any>,
+	geoipDb: string | undefined,
+	iKnowWhatImDoing: boolean,
+): Promise<boolean> {
+	const ipv6 = await utilsDeps.publicIpv6();
+	if (ipv6 === null) {
+		return false;
+	}
+	let ipv6Config: Record<string, any> = {};
+	try {
+		ipv6Config = (await utilsDeps.getGeolocation(ipv6, geoipDb)).asConfig();
+	} catch (error) {
+		if (!(error instanceof UnknownIPLocation)) {
+			throw error;
+		}
+	}
+	if (
+		["timezone", "locale:region"].every(
+			(key) => ipv6Config[key] === geoConfig[key],
+		)
+	) {
+		return true;
+	}
+	LeakWarning.warn("ipv6_elsewhere", iKnowWhatImDoing);
+	return false;
+}
+
+/**
+ * Warns for each coherence violation the launch left in place because the
+ * caller set the values involved. Camoufox does not overwrite what the caller
+ * passed, but an identity no real machine presents is detectable, and a caller
+ * that records its identities needs to know that it holds one (#956).
+ */
+function warnKeptIncoherent(violations: coherence.Violation[]): void {
+	for (const violation of violations) {
+		if (!violation.kept?.length) continue;
+		const keys = violation.kept.join(", ");
+		warn(
+			loadWarnings()
+				.caller_value_incoherent.replaceAll("{keys}", keys)
+				.replace("{detail}", () => violation.detail),
+			"LeakWarning",
+		);
+	}
+}
+
+/**
  * Warns the user if they are manually setting properties that Camoufox already
  * sets internally.
  */
-export function warnManualConfig(config: Record<string, any>): void {
+function warnManualConfig(config: Record<string, any>): void {
 	// Manual locale setting
 	if (
 		isDomainSet(
@@ -873,7 +1079,7 @@ export function warnManualConfig(config: Record<string, any>): void {
 	if (isDomainSet(config, "navigator.maxTouchPoints")) {
 		LeakWarning.warn("max_touch_points", false);
 	}
-	if (isTruthy(config.instantAnimations)) {
+	if (pyTruthy(config.instantAnimations)) {
 		LeakWarning.warn("instant_animations", false);
 	}
 	// Manual screen/window setting
@@ -904,6 +1110,13 @@ export function camouConfigBlob(fromOptions: Record<string, any>): string {
 		.sort((a, b) => a[0] - b[0])
 		.map(([, v]) => v)
 		.join("");
+}
+
+/** The OS of the identity these launch options claim, the host's when they
+ * claim no user agent. */
+export function launchOs(fromOptions: Record<string, any>): OsName {
+	const blob = camouConfigBlob(fromOptions);
+	return OS_NAMES[getTargetOs(blob ? JSON.parse(blob) : {})];
 }
 
 /**
@@ -979,7 +1192,7 @@ export const STOCK_MEDIA_DEFAULTS = {
 } as const;
 
 /** Fill STOCK_MEDIA_DEFAULTS into any media option the caller left unset. */
-export function withStockMediaDefaults(
+function withStockMediaDefaults(
 	opts: Record<string, any>,
 ): Record<string, any> {
 	const out = { ...opts };
@@ -1005,6 +1218,38 @@ export function attachStockMediaDefaults<T>(target: T): T {
 	return target;
 }
 
+const CAMOUFOX_SOCKS5_AUTH = Symbol.for("camoufox.socks5Auth");
+
+/**
+ * Let newContext()/newPage() of `target` take a SOCKS5 proxy with a username
+ * and password (python/src/camoufox/utils.py attach_socks5_auth).
+ *
+ * Playwright refuses one ("Browser does not support socks5 proxy
+ * authentication"). The context is made with the proxy alone, and an init
+ * script hands Juggler the credentials before newContext() resolves
+ * (socks5Auth, proxyAuthInitScript). Playwright's newPage() makes its context
+ * through newContext(), so it is covered too.
+ */
+export function attachSocks5Auth<T>(target: T): T {
+	const owner = target as any;
+	const original = owner?.newContext;
+	if (typeof original !== "function" || original[CAMOUFOX_SOCKS5_AUTH])
+		return target;
+	const newContext = async (options?: Record<string, any>, ...rest: any[]) => {
+		const [proxy, auth] = socks5Auth(options?.proxy);
+		const context = await original.call(
+			target,
+			options && auth ? { ...options, proxy } : options,
+			...rest,
+		);
+		if (auth) await context.addInitScript(proxyAuthInitScript(auth));
+		return context;
+	};
+	(newContext as any)[CAMOUFOX_SOCKS5_AUTH] = true;
+	owner.newContext = newContext;
+	return target;
+}
+
 /**
  * Warn when newPage()/newContext() asks for isMobile: Camoufox only has desktop
  * identities, and Juggler ignores the option (TargetRegistry.js).
@@ -1020,6 +1265,108 @@ export function attachDesktopOnlyWarning<T>(target: T): T {
 		};
 	}
 	return target;
+}
+
+/** The machine a browser's contexts must claim: its OS and, if hardware, its GPU. */
+export type HostIdentity = [TargetOS | null, Gpu | null];
+
+/**
+ * Whether the canvas is covered, and the host GPU the identity claims.
+ *
+ * The canvas renders on the host, so the identity claims the host's GPU when it
+ * can: on the host's OS, with no GPU named, a GPU or software renderer fpgen has
+ * recorded there. With WebGL off no GPU is claimed. Any other identity
+ * contradicts the pixels, so the canvas is covered unless the caller chose
+ * canvas_noise: false.
+ */
+export async function planRendering(
+	targetOs: string | null,
+	canvasNoise: boolean | null | undefined,
+	namedGpu: boolean,
+	webglDisabled: boolean,
+	probe: () => Promise<Gpu | null>,
+): Promise<[boolean, Gpu | null]> {
+	if (canvasNoise) return [true, null];
+	if (targetOs && targetOs === utilsDeps.hostOsKey() && !namedGpu) {
+		const host = webglDisabled ? null : await probe();
+		if (host === null) return [false, null];
+		const recorded = await utilsDeps.firefoxGpus(targetOs);
+		if (
+			recorded.some(
+				([vendor, renderer]) => vendor === host[0] && renderer === host[1],
+			)
+		) {
+			return [false, host];
+		}
+	}
+	return [canvasNoise == null, null];
+}
+
+/**
+ * For a launch without the canvas placeholder, the machine its contexts must
+ * claim: the host's OS, and the host GPU it claims (planRendering). Only for
+ * the default `canvasNoise` (undefined); a caller who chose it, or built the
+ * options, keeps their contexts as they ask. Read before the launch, so a
+ * failed probe leaves no browser behind.
+ */
+export async function hostIdentity(
+	fromOptions: Record<string, any>,
+	canvasNoise: boolean | undefined,
+): Promise<HostIdentity | null> {
+	const prefs = fromOptions.firefoxUserPrefs ?? {};
+	if (canvasNoise != null || hasCanvasPlaceholder(prefs)) return null;
+	// Without the placeholder, the launch claimed the host's OS and no named GPU.
+	const hostOs = utilsDeps.hostOsKey();
+	const [covered, gpu] = await planRendering(
+		hostOs,
+		undefined,
+		false,
+		Boolean(prefs["webgl.disabled"]),
+		() =>
+			utilsDeps.hostGpu(
+				fromOptions.executablePath,
+				fromOptions.headless,
+				fromOptions.env,
+				prefs,
+			),
+	);
+	return covered ? null : [hostOs, gpu];
+}
+
+/**
+ * The OS and GPU a new context on `browser` claims (null: drawn).
+ *
+ * On a browser without the canvas placeholder they are the host's, since the
+ * canvas renders there; asking for anything else throws.
+ */
+export function contextIdentity(
+	browser: any,
+	os: string | undefined,
+	preset: Record<string, any> | undefined,
+): [string | undefined, Gpu | null] {
+	const hostIdentity: [TargetOS, Gpu | null] | undefined =
+		browser._camoufoxHostIdentity;
+	if (!hostIdentity) return [os, null];
+	const [hostOs, gpu] = hostIdentity;
+	const hostName = OS_NAMES[hostOs];
+	const hasPreset = pyTruthy(preset);
+	const presetGpu = preset?.webgl ?? {};
+	if (
+		(os || hostName) !== hostName ||
+		(hasPreset &&
+			targetOsFromPlatform(preset?.navigator?.platform ?? "") !== hostName) ||
+		(gpu &&
+			hasPreset &&
+			(presetGpu.unmaskedVendor !== gpu[0] ||
+				presetGpu.unmaskedRenderer !== gpu[1]))
+	) {
+		throw new ValueError(
+			`This browser renders its canvas as this ${hostName} machine, so its contexts claim it` +
+				`${gpu ? ` and its GPU ${JSON.stringify(gpu)}` : ""}. Launch it with canvas_noise: true ` +
+				"to give a context another OS or GPU.",
+		);
+	}
+	return [hostName, gpu];
 }
 
 /**
@@ -1062,14 +1409,68 @@ export function attachNoViewportDefault<T>(target: T): T {
 	return target;
 }
 
+/** The headless modes NewBrowser and launchServer accept. */
+export type Headless = boolean | "virtual" | "virtual-gpu";
+
+/** The options of the display headless="virtual-gpu" starts. */
+export interface GpuDisplayOptions {
+	/** The GPU for headless="virtual-gpu": an index, a render or card node, a
+	 * PCI address, vendor:device ids or a vendor name. Defaults to
+	 * $CAMOUFOX_GPU, or the host's only GPU. */
+	gpu?: string | number;
+	/** Fail the launch (the default) when the browser on the GPU display does
+	 * not render on the GPU; false warns instead. */
+	require_gpu?: boolean;
+}
+
 /**
- * Attaches the virtual display to the browser's cleanup. (Python has an async
- * and a sync variant; playwright-core has one API.)
+ * Start the display headless="virtual" or "virtual-gpu" asks for.
+ *
+ * Takes the display's own options out of `options` and points the launch at
+ * the display. Returns the display, or null, and the headless value to launch
+ * with.
  */
-export function attachVirtualDisplay<T>(
+export async function startVirtualDisplay(
+	headless: Headless | undefined,
+	debug: boolean | undefined,
+	options: LaunchOptions & GpuDisplayOptions,
+): Promise<[VirtualDisplay | null, boolean | undefined]> {
+	const { gpu, require_gpu } = options;
+	delete options.gpu;
+	delete options.require_gpu;
+	let display: VirtualDisplay;
+	if (headless === "virtual-gpu") {
+		display = new GpuDisplay(
+			utilsDeps.selectGpu(gpu),
+			debug ?? false,
+			require_gpu !== false,
+		);
+		options.firefox_user_prefs = {
+			...GPU_PREFS,
+			...options.firefox_user_prefs,
+		};
+	} else if (gpu !== undefined || require_gpu !== undefined) {
+		throw new ValueError(
+			"gpu and require_gpu apply to headless='virtual-gpu' only",
+		);
+	} else if (headless === "virtual") {
+		display = new VirtualDisplay(debug ?? false);
+	} else {
+		return [null, headless];
+	}
+	options.virtual_display = await display.get();
+	return [display, false];
+}
+
+/**
+ * Attaches the virtual display to the browser's cleanup, and on a GPU display
+ * checks the browser renders on the GPU. (Python has an async and a sync
+ * variant; playwright-core has one API.)
+ */
+export async function attachVirtualDisplay<T>(
 	browser: T,
 	virtualDisplay?: VirtualDisplay | null,
-): T {
+): Promise<T> {
 	if (!virtualDisplay) return browser; // Skip if no virtual display is provided
 
 	const target = browser as any;
@@ -1089,36 +1490,35 @@ export function attachVirtualDisplay<T>(
 	);
 	target._virtualDisplay = virtualDisplay;
 
+	if (virtualDisplay instanceof GpuDisplay) {
+		try {
+			await proveGpu(target, virtualDisplay);
+		} catch (error) {
+			await target.close();
+			throw error;
+		}
+	}
 	return browser;
 }
 
 /**
- * The version of the build about to be launched.
- *
- * installedVerStr() answers "which release did `camoufox fetch` put in the
- * cache", which is the wrong question when the caller named a binary. Firefox
- * writes application.ini beside the executable, so when a path is given the
- * answer is right there. Falls back to the installed release when it is not.
+ * The Firefox version of the build about to launch: the named executable's own
+ * application.ini, or the installed release. A named executable without one
+ * throws, since claiming another build's version would leak in the UA.
  */
 export function resolveVerstr(executablePath?: string | null): string {
-	if (executablePath) {
-		const ini = path.join(path.dirname(executablePath), "application.ini");
-		try {
-			for (const line of fs.readFileSync(ini, "utf-8").split(/\r\n|\r|\n/)) {
-				if (line.startsWith("Version=")) {
-					const version = line.split("=").slice(1).join("=").trim();
-					if (version) return version;
-				}
-			}
-		} catch {
-			// fall through
+	if (!executablePath) return utilsDeps.installedVerStr();
+	const ini = buildFile(executablePath, "application.ini");
+	for (const line of fs.readFileSync(ini, "utf-8").split(/\r\n|\r|\n/)) {
+		if (line.startsWith("Version=")) {
+			return line.slice("Version=".length).trim();
 		}
 	}
-	return utilsDeps.installedVerStr();
+	throw new ValueError(`${ini} names no Version`);
 }
 
 /** A bound on the screen a generated fingerprint may claim. */
-export type ScreenConstraint =
+type ScreenConstraint =
 	| Screen
 	| {
 			min_width?: number;
@@ -1160,13 +1560,29 @@ export interface LaunchOptions {
 	disable_coop?: boolean;
 	/** Use a specific WebGL vendor/renderer pair, as [vendor, renderer]. */
 	webgl_config?: [string, string];
+	/** The CPU the identity computes as: { arch: "x86" or "arm", manufacturer },
+	 * either key optional (a manufacturer implies its arch). Firefox never
+	 * reports it, but canvas pixels, Web Audio samples, encoded Opus,
+	 * relaxed-SIMD wasm and NaN signs differ between x86-64 and ARM64, and
+	 * canvas and Opus between Intel and AMD; the browser computes them as the
+	 * claimed CPU does. Manufacturers per OS: macos x86 intel, arm apple;
+	 * windows x86 intel or amd, arm qualcomm; linux x86 intel or amd, arm
+	 * apple, qualcomm, broadcom, nvidia, ampere, rockchip, mediatek, amlogic or
+	 * allwinner. A pair no machine on the OS has (an AMD Mac, an Apple x86 CPU),
+	 * or one the GPU contradicts (an Apple GPU on x86, an Intel iGPU on AMD),
+	 * throws ValueError. Without `os`, the OS is drawn among those with a
+	 * recorded GPU for the CPU. By default the CPU follows the GPU (Apple GPU:
+	 * Apple ARM; Intel iGPU or Intel Mac: Intel; Radeon iGPU: AMD) and a core
+	 * count only Intel ships, otherwise x86 drawn 81% Intel, as among
+	 * Firefox's x86 users. */
+	cpu?: { arch?: "x86" | "arm"; manufacturer?: string };
 	/** Calculate longitude, latitude, timezone, country, & locale based on the IP
 	 * address. Pass the target IP address to use, or `true` to find it. */
 	geoip?: string | boolean;
 	/** Name of the GeoIP database to use (e.g. "GeoIP AIO by daijro"). */
 	geoip_db?: string;
-	/** Humanize the cursor movement: `true`, or the MAX duration in seconds. */
-	humanize?: boolean | number;
+	/** Driver-side humanization per channel, `{ mouse, keyboard, scroll, seed }` of myuri() or raw(); `true` is myuri() on every channel, and a channel the object omits is myuri(). The browser never humanizes input itself. */
+	humanize?: HumanizeSetting;
 	/** Locale(s) to use. The first listed locale is used for the Intl API. */
 	locale?: string | string[];
 	/** List of Firefox addons to use (paths to extracted addons). */
@@ -1188,7 +1604,10 @@ export interface LaunchOptions {
 	fingerprint_preset?: boolean | Record<string, any>;
 	/** Firefox version to use. Defaults to the current Camoufox version. */
 	ff_version?: number;
-	/** Whether to run the browser in headless mode. Defaults to false. */
+	/** Whether to run the browser in headless mode. Defaults to false.
+	 * `true` is Firefox's own headless mode and starts no display; only
+	 * `"virtual"` and `"virtual-gpu"` (Camoufox, NewBrowser and launchServer)
+	 * start one. launchOptions() alone starts no display. */
 	headless?: boolean;
 	/** Whether to enable running scripts in the main world ("mw:" prefix). */
 	main_world_eval?: boolean;
@@ -1197,7 +1616,7 @@ export interface LaunchOptions {
 	/** Custom Camoufox browser executable path. */
 	executable_path?: string;
 	/** Select a specific installed browser version ("official/beta.20",
-	 * "beta.20", "134.0.2-beta.20"). Defaults to the active version. */
+	 * "beta.20", "134.0.2-beta.20"). Never downloaded. Defaults to the paired build. */
 	browser?: string;
 	/** Firefox user preferences to set. */
 	firefox_user_prefs?: Record<string, any>;
@@ -1213,11 +1632,19 @@ export interface LaunchOptions {
 	i_know_what_im_doing?: boolean;
 	/** Prints the config being sent to Camoufox. */
 	debug?: boolean;
-	/** Virtual display number, e.g. ":99". Handled by Camoufox & NewBrowser. */
+	/** Virtual display number, e.g. ":99". Handled by Camoufox, NewBrowser and launchServer. */
 	virtual_display?: string;
 	/** Pin the browser to navigator.hardwareConcurrency cores (Linux/Windows).
 	 * OFF by default -- it costs real CPU and serializes concurrent launches. */
 	pin_cpu_cores?: boolean;
+	/** Replace canvas and WebGL readback with random data, as
+	 * privacy.resistFingerprinting does in LibreWolf, Tor Browser and Mullvad
+	 * Browser. Stock Firefox does not, so it warns. By default (undefined) the
+	 * identity on the host's OS claims the GPU the host renders with, uncovered;
+	 * it is on whenever the identity claims another OS or another GPU
+	 * (webgl_config, a preset's, or a host GPU fpgen never recorded), whose
+	 * canvas would otherwise show the host. */
+	canvas_noise?: boolean | null;
 	/** Additional Firefox launch options, passed straight through to Playwright. */
 	[key: string]: any;
 }
@@ -1236,6 +1663,7 @@ export async function launchOptions({
 	block_webgl,
 	disable_coop,
 	webgl_config,
+	cpu,
 	geoip,
 	geoip_db,
 	humanize,
@@ -1263,31 +1691,43 @@ export async function launchOptions({
 	debug,
 	virtual_display,
 	pin_cpu_cores,
+	canvas_noise,
 	...passthrough
 }: LaunchOptions = {}): Promise<Record<string, any>> {
 	utilsDeps.ensureBrowserProfileDir(env);
 
-	// Build the config
-	config ??= {};
+	// The launch fills these in, so it works on copies: a caller's object
+	// reused for a second launch would otherwise carry the first identity's
+	// values in, as if the caller had set them.
+	config = { ...config };
+	addons = [...(addons ?? [])];
+	args = [...(args ?? [])];
+	firefox_user_prefs = { ...firefox_user_prefs };
 
 	// Set default values for optional arguments
 	headless ??= false;
-	addons ??= [];
-	args ??= [];
-	firefox_user_prefs ??= {};
 	custom_fonts_only ??= false;
 	i_know_what_im_doing ??= false;
 	// Keep per-launch overrides isolated from the process environment and from
 	// mappings supplied by callers. In particular, DISPLAY must not outlive the
 	// virtual display that owns it.
 	env = env == null ? ({ ...process.env } as EnvVars) : { ...env };
-	if (executable_path == null) {
-		// Point every launch at a specific build without threading the path
-		// through each call site. Absent the variable nothing changes.
-		const envExecutable = (process.env.CAMOUFOX_EXECUTABLE_PATH ?? "").trim();
-		if (envExecutable) {
-			executable_path = envExecutable;
+	// CAMOUFOX_EXECUTABLE_PATH points every launch at a specific build without
+	// threading the path through each call site; the CI runners set it.
+	const envExecutable = (process.env.CAMOUFOX_EXECUTABLE_PATH ?? "").trim();
+	if (browser) {
+		if (executable_path || envExecutable) {
+			throw new ValueError(
+				`browser '${browser}' selects an installed build, but ` +
+					`${executable_path ? "executable_path" : "CAMOUFOX_EXECUTABLE_PATH"} ` +
+					"names a binary too. Pass one of them.",
+			);
 		}
+		// A selected build is launched like a caller's own binary: its files
+		// are read from beside it, and the paired build is neither used nor fetched.
+		executable_path = utilsDeps.selectedLaunchPath(browser);
+	} else if (executable_path == null && envExecutable) {
+		executable_path = envExecutable;
 	}
 	if (typeof executable_path === "string") {
 		executable_path = path.resolve(executable_path);
@@ -1307,19 +1747,28 @@ export async function launchOptions({
 	if (!i_know_what_im_doing) {
 		warnManualConfig(config);
 	}
+	if (cpu !== undefined && cpu !== null) {
+		targetOsOption = await osForCpu(cpu, targetOsOption);
+	}
+	const callerKeys: ReadonlySet<string> = new Set(Object.keys(config));
 
 	// Snapshot which domains the USER set before fingerprint generation fills in
 	// the rest. The post-generation corrections below must only touch generated
 	// values, never override what the user passed.
 	const userSetNavigator = isDomainSet(config, "navigator.");
+	const userSetArch = isDomainSet(
+		config,
+		"navigator.platform",
+		"navigator.oscpu",
+	);
 	const userSetScreenWindow = isDomainSet(config, "screen.", "window.");
 	const userSetMediaDevices = isDomainSet(config, "mediaDevices:");
 	const userSetFonts = Boolean(fonts?.length) || isDomainSet(config, "fonts");
-	const userSetVoices = isDomainSet(config, "voices");
+	const userSetVoices = isDomainSet(config, "voices", "voices:speechd");
 	const userSetDnt = "navigator.doNotTrack" in config;
 	const userSetGpc = "navigator.globalPrivacyControl" in config;
 	const userSetAcceptEncoding = "headers.Accept-Encoding" in config;
-	const userSetAudioSeed = "audio:seed" in config;
+	dropAudioSeed(config);
 
 	// The salt that makes every seeded draw belong to this identity (see
 	// fingerprints.identitySalt): stable when the caller pinned the identity --
@@ -1337,26 +1786,31 @@ export async function launchOptions({
 	}
 
 	// Assert the target OS is valid
-	if (isTruthy(targetOsOption)) {
+	if (pyTruthy(targetOsOption)) {
 		checkValidOs(targetOsOption as ListOrString);
-	} else if (isTruthy(webgl_config)) {
+	} else if (pyTruthy(webgl_config)) {
 		// webgl_config requires OS to be set
 		throw new ValueError("OS must be set when using webgl_config");
-	}
-
-	// Add the default addons
-	await utilsDeps.addDefaultAddons(addons, exclude_addons);
-
-	// Confirm all addon paths are valid
-	if (addons.length) {
-		utilsDeps.confirmPaths(addons);
-		config.addons = addons;
 	}
 
 	// The managed install is resolved lazily in Python (camoufox_path() may
 	// download); here that download is async, so do it before any sync lookup.
 	if (!executable_path) {
 		await utilsDeps.ensureCamoufoxInstalled();
+	}
+	warnIfPackageOutdated();
+
+	// The default addons are the ones that build bundles, beside its binary
+	await utilsDeps.addDefaultAddons(
+		addons,
+		exclude_addons,
+		executable_path ? String(executable_path) : utilsDeps.launchPath(),
+	);
+
+	// Confirm all addon paths are valid
+	if (addons.length) {
+		utilsDeps.confirmPaths(addons);
+		config.addons = addons;
 	}
 
 	// Get the Firefox version
@@ -1375,12 +1829,12 @@ export async function launchOptions({
 		if (!i_know_what_im_doing) {
 			checkCustomFingerprint(fingerprint);
 		}
-	} else if (isTruthy(fingerprint_preset)) {
+	} else if (pyTruthy(fingerprint_preset)) {
 		// User opted into real fingerprint presets
 		const preset = isPlainObject(fingerprint_preset)
 			? fingerprint_preset
 			: await utilsDeps.getRandomPreset(targetOsOption, ffVersionStr);
-		if (isTruthy(preset)) {
+		if (pyTruthy(preset)) {
 			mergeInto(
 				config,
 				await utilsDeps.fromPreset(preset as any, ffVersionStr, salt),
@@ -1413,6 +1867,43 @@ export async function launchOptions({
 	}
 
 	const targetOs = getTargetOs(config);
+	if (cpu !== undefined && cpu !== null) {
+		Object.assign(config, coherence.resolveCpu(cpu, targetOs));
+	}
+
+	// fpgen.yml leaves devicePixelRatio unmapped, so the page reports the
+	// rendering scale while the screen keeps fpgen's CSS sizes. A drawn ratio no
+	// display offers is a browser zoom that shrank those sizes (1760x990 at
+	// 1.0909 is a 1920x1080 monitor at 110%): it moves to the display's scale
+	// with the geometry rescaled, so the screen is the display it was recorded
+	// on. Here, before the display clamp and the available area are derived
+	// from it.
+	if (
+		!usedPreset &&
+		fingerprint != null &&
+		typeof fingerprint === "object" &&
+		!userSetScreenWindow
+	) {
+		const drawnDpr = (fingerprint as Record<string, any>).window
+			?.devicePixelRatio;
+		if (
+			!("window.devicePixelRatio" in config) &&
+			coherence.isZoomedRatio(drawnDpr, targetOs)
+		) {
+			// A caller's layout.css.devPixelsPerPx is the scale the page renders
+			// at, so the ratio moves to that: otherwise the page reports one
+			// devicePixelRatio and matches another in matchMedia('(resolution)').
+			const callerScale = Number(
+				firefox_user_prefs["layout.css.devPixelsPerPx"] ?? -1,
+			);
+			config["window.devicePixelRatio"] = drawnDpr;
+			coherence.repairDevicePixelRatio(
+				config,
+				targetOs,
+				callerScale > 0 ? callerScale : undefined,
+			);
+		}
+	}
 
 	// A preset whose screen is a phone viewport is not a real desktop device.
 	if (!userSetScreenWindow && coherence.screenIsImplausible(config)) {
@@ -1422,10 +1913,9 @@ export async function launchOptions({
 
 	// Correct fingerprint inconsistencies that leak as headless /
 	// impossible-geometry tells, unless the user is driving these themselves.
-	if (!userSetNavigator) {
-		utilsDeps.fixNavigatorArch(config, targetOs);
+	if (!userSetArch) utilsDeps.fixNavigatorArch(config, targetOs);
+	if (!userSetNavigator)
 		utilsDeps.fixHardwareConcurrency(config, Boolean(pin_cpu_cores));
-	}
 	if (!userSetScreenWindow) {
 		// Lift netbook-era geometry to something current hardware reports,
 		// before the display clamp below so a genuinely small real monitor still
@@ -1437,18 +1927,21 @@ export async function launchOptions({
 		// the screen it is drawn on. headless has no window to overflow, and
 		// headless="virtual" reaches here as headless=false with a 1x1 Xvfb.
 		if (headless === false && !virtual_display && screenCons) {
+			const fit = physicalScale(config);
 			utilsDeps.clampScreenToDisplay(
 				config,
-				screenCons.maxWidth as number,
-				screenCons.maxHeight as number,
+				(screenCons.maxWidth &&
+					Math.trunc(screenCons.maxWidth / fit)) as number,
+				(screenCons.maxHeight &&
+					Math.trunc(screenCons.maxHeight / fit)) as number,
 			);
 		}
-		utilsDeps.fixScreenNoTaskbar(config, targetOs);
+		utilsDeps.followBaselineProtection(config, targetOs);
 		utilsDeps.clampWindowDimensions(config);
 		utilsDeps.clampWindowPosition(config);
 	}
 
-	// Deliberately NOT setting window.history.length: settings/camoufox.cfg runs
+	// Deliberately NOT setting window.history.length: browser/settings/camoufox.cfg runs
 	// Firefox's stock max_entries, so the real value starts at 1 and grows with
 	// each navigation; pinning it would contradict history.back().
 
@@ -1460,19 +1953,17 @@ export async function launchOptions({
 	if (custom_fonts_only) {
 		firefox_user_prefs["gfx.bundled-fonts.activate"] = 0;
 		if (fonts?.length) {
-			LeakWarning.warn("custom_fonts_only");
+			LeakWarning.warn("custom_fonts_only", i_know_what_im_doing);
 		} else {
 			throw new ValueError(
 				"No custom fonts were passed, but `custom_fonts_only` is enabled.",
 			);
 		}
-	} else if (!userSetFonts || !isTruthy(config.fonts)) {
+	} else if (!userSetFonts || !pyTruthy(config.fonts)) {
 		// Draw the font subset HERE, after every identity fix-up above, so the
 		// seed sees the final UA/screen/cores/GPU: the same presented identity
 		// always gets the same font list (#442/#765).
-		const osName =
-			({ win: "windows", mac: "macos", lin: "linux" } as const)[targetOs] ??
-			"macos";
+		const osName = OS_NAMES[targetOs] ?? "macos";
 		try {
 			config.fonts = utilsDeps.generateRandomFontSubset(
 				osName,
@@ -1516,6 +2007,40 @@ export async function launchOptions({
 		setInto(firefox_user_prefs, "ui.useOverlayScrollbars", 1);
 	}
 
+	// Stock doubles a wheel's lines on Windows and Linux and never on macOS, and
+	// a page reads the result in deltaY (docs/input-dispatch.md).
+	setInto(
+		firefox_user_prefs,
+		"mousewheel.system_scroll_override.enabled",
+		targetOs !== "mac",
+	);
+
+	// A Windows identity on another host: answers that come from the host
+	// build's platform code are set to what stock Windows Firefox gives.
+	if (targetOs === "win" && utilsDeps.hostOsKey() !== "win") {
+		// Math.sin/cos/tan/pow as the Windows CRT computes them, to the last bit
+		// (windows-crt-math.patch).
+		setInto(firefox_user_prefs, "javascript.options.use_ucrt_math", true);
+
+		// Keyboard: Windows' shortcut tables instead of GTK's text bindings, and
+		// AltGr as keyCode 18 rather than 225 (windows-keyboard.patch).
+		setInto(config, "input:windowsKeyboard", true);
+
+		for (const [pref, value] of Object.entries(WINDOWS_BEHAVIOUR_PREFS)) {
+			setInto(firefox_user_prefs, pref, value);
+		}
+
+		// The scrollbars pinned above are drawn by the host build's theme (GTK's
+		// 12 px where Windows 10 draws 17): draw Windows' own, 4 Windows 10 or
+		// 5 Windows 11 (17 px: only Windows' build reads a system metric).
+		const overlay = firefox_user_prefs["ui.useOverlayScrollbars"];
+		setInto(
+			firefox_user_prefs,
+			"widget.non-native-theme.scrollbar.style",
+			overlay ? 5 : 4,
+		);
+	}
+
 	// Per-character font fallback, LINUX ONLY: with async fallback on, the
 	// first measurement of a character only one bundled family provides returns
 	// the primary family's .notdef. macOS must NOT get this.
@@ -1545,7 +2070,7 @@ export async function launchOptions({
 		dnt != null && pyStr(dnt) === "1";
 	const gpc = config["navigator.globalPrivacyControl"];
 	firefox_user_prefs["privacy.globalprivacycontrol.enabled"] =
-		gpc != null ? isTruthy(gpc) : false;
+		gpc != null ? pyTruthy(gpc) : false;
 
 	// Accept-Encoding: Firefox's own value is already what the identity claims,
 	// so the generated header is dropped unless the caller set it.
@@ -1553,18 +2078,8 @@ export async function launchOptions({
 		delete config["headers.Accept-Encoding"];
 	}
 
-	// The audio noise seed follows the identity: a returning "same device" must
-	// reproduce its audio hash (#442/#765). Never 0 (0 disables the noise).
-	// There is no canvas seed: the browser adds no canvas noise (#528), and no
-	// glyph-spacing noise either (ci/tribal-rules.yml: no-glyph-spacing-noise).
-	if (!userSetAudioSeed) {
-		config["audio:seed"] = audioSeedFromIdentity(
-			utilsDeps.identitySeed(config, salt),
-		);
-	}
-
 	// Set geolocation
-	if (isTruthy(geoip)) {
+	if (pyTruthy(geoip)) {
 		geoipAllowed(); // Assert that geoip is allowed
 
 		let geoipIp: string;
@@ -1581,14 +2096,14 @@ export async function launchOptions({
 		if (!block_webrtc) {
 			if (validIPv4(geoipIp)) {
 				setInto(config, "webrtc:ipv4", geoipIp);
-				firefox_user_prefs["network.dns.disableIPv6"] = true;
 			} else if (validIPv6(geoipIp)) {
 				setInto(config, "webrtc:ipv6", geoipIp);
 			}
 		}
 
 		const geolocation = await utilsDeps.getGeolocation(geoipIp, geoip_db);
-		for (const [key, value] of Object.entries(geolocation.asConfig())) {
+		const geoConfig = geolocation.asConfig();
+		for (const [key, value] of Object.entries(geoConfig)) {
 			if (
 				[
 					"timezone",
@@ -1602,6 +2117,18 @@ export async function launchOptions({
 				config[key] = value;
 			}
 		}
+
+		// Without a proxy, a site that has an IPv6 address sees this host's,
+		// not the IPv4 address the identity was drawn from. Keep IPv6 only when
+		// it places the host where the identity does; otherwise the browser
+		// behaves as on an IPv4-only network.
+		if (
+			!proxy &&
+			validIPv4(geoipIp) &&
+			!(await keepsIPv6(geoConfig, geoip_db, i_know_what_im_doing))
+		) {
+			config["network:ipv4Only"] = true;
+		}
 	}
 
 	// A page that receives a position without a prompt must also see
@@ -1611,7 +2138,7 @@ export async function launchOptions({
 	} else if (
 		// Raise a warning when a proxy is being used without spoofing
 		// geolocation. This warning cannot be ignored with i_know_what_im_doing.
-		isTruthy(proxy) &&
+		pyTruthy(proxy) &&
 		!(proxy?.server ?? "").includes("localhost") &&
 		!isDomainSet(config, "geolocation")
 	) {
@@ -1619,20 +2146,20 @@ export async function launchOptions({
 	}
 
 	// Set locale
-	if (isTruthy(locale)) {
+	if (pyTruthy(locale)) {
 		await handleLocales(locale as string | string[], config);
 	}
 
 	// Select the browser's UI locale to match the Intl locale. Always set: an
 	// EMPTY value would follow the host OS locale.
 	let requested: string;
-	if (isTruthy(config["locale:language"])) {
+	if (pyTruthy(config["locale:language"])) {
 		requested = [
 			config["locale:language"],
 			config["locale:script"],
 			config["locale:region"],
 		]
-			.filter((part) => isTruthy(part))
+			.filter((part) => pyTruthy(part))
 			.join("-");
 	} else {
 		requested = "en-US";
@@ -1643,21 +2170,25 @@ export async function launchOptions({
 	// `voices` unset exposes every native voice on the box (#731). Drawn after
 	// the locale is resolved: the Windows voice list is the display language's
 	// pack.
-	if (!userSetVoices || !("voices" in config)) {
-		const osNameV =
-			({ win: "windows", mac: "macos", lin: "linux" } as const)[targetOs] ??
-			"macos";
+	if (
+		!userSetVoices ||
+		(!("voices" in config) && !("voices:speechd" in config))
+	) {
+		const osNameV = OS_NAMES[targetOs] ?? "macos";
 		let voiceLocale = config["navigator.language"];
-		if (isTruthy(config["locale:language"])) {
+		if (pyTruthy(config["locale:language"])) {
 			voiceLocale = [config["locale:language"], config["locale:region"]]
-				.filter((part) => isTruthy(part))
+				.filter((part) => pyTruthy(part))
 				.join("-");
 		}
 		try {
-			config.voices = utilsDeps.generateRandomVoiceSubset(
-				osNameV,
-				voiceLocale ?? null,
-				utilsDeps.identitySeed(config, salt),
+			Object.assign(
+				config,
+				utilsDeps.drawVoiceConfig(
+					osNameV,
+					voiceLocale ?? null,
+					utilsDeps.identitySeed(config, salt),
+				),
 			);
 		} catch (e) {
 			if (!isPyError(e, "OSError", "ValueError", "KeyError")) throw e;
@@ -1678,15 +2209,9 @@ export async function launchOptions({
 	// it. setInto leaves an explicit caller value alone.
 	setInto(config, "voices:blockIfNotDefined", true);
 
-	// Pass the humanize option
-	if (isTruthy(humanize)) {
-		setInto(config, "humanize", true);
-		// MaskConfig expects maxTime to be a JSON number.
-		// float(humanize): a JSON number with a floating-point representation.
-		if (typeof humanize === "number") {
-			setInto(config, "humanize:maxTime", new PyFloat(humanize));
-		}
-	}
+	// humanize runs in the driver (_humanize_playwright.ts): checked here, and
+	// nothing about it reaches the browser's config.
+	normalize(humanize);
 
 	// Enable the main world context creation
 	if (main_world_eval) {
@@ -1698,19 +2223,36 @@ export async function launchOptions({
 		setInto(config, "allowAddonNewtab", true);
 	}
 
-	// Set Firefox user preferences. Each toggle writes its pref on or off: a
-	// persistent profile keeps a user.js pref in prefs.js after the launch that
-	// set it, so a flag that only wrote when on stayed on for good.
+	// Fresh profiles get a toggle's pref only when on. A persistent profile
+	// may need the stock value written once to clear an earlier toggled value.
 	if (block_images) {
 		LeakWarning.warn("block_images", i_know_what_im_doing);
 	}
 	if (disable_coop) {
 		LeakWarning.warn("disable_coop", i_know_what_im_doing);
 	}
-	firefox_user_prefs["permissions.default.image"] ??= block_images ? 2 : 1;
-	firefox_user_prefs["media.peerconnection.enabled"] ??= !block_webrtc;
-	firefox_user_prefs["browser.tabs.remote.useCrossOriginOpenerPolicy"] ??=
-		!disable_coop;
+	const profileDir = (passthrough.user_data_dir ?? passthrough.userDataDir) as
+		| string
+		| undefined;
+	for (const [on, pref, stock, toggled] of [
+		[block_images, "permissions.default.image", 1, 2],
+		[block_webrtc, "media.peerconnection.enabled", true, false],
+		[
+			disable_coop,
+			"browser.tabs.remote.useCrossOriginOpenerPolicy",
+			true,
+			false,
+		],
+	] as [unknown, string, unknown, unknown][]) {
+		setTogglePref(
+			firefox_user_prefs,
+			pref,
+			Boolean(on),
+			stock,
+			toggled,
+			profileDir,
+		);
+	}
 	// A persistent context takes its context options here.
 	if (passthrough.is_mobile || passthrough.isMobile) {
 		LeakWarning.warn("is_mobile", i_know_what_im_doing);
@@ -1719,7 +2261,27 @@ export async function launchOptions({
 	// Drop values the source supplied that this identity cannot keep, before the
 	// WebGL pool below defers to them. Here, not earlier, because the check
 	// reads the core count and the screen, which the launch replaces above.
-	coherence.dropIncoherentSourceValues(config, targetOs);
+	warnKeptIncoherent(
+		coherence.dropIncoherentSourceValues(config, targetOs, callerKeys),
+	);
+
+	const resolvedExecutable = executable_path
+		? String(executable_path)
+		: utilsDeps.launchPath();
+
+	const [coverCanvas, host] = await planRendering(
+		targetOs,
+		canvas_noise,
+		pyTruthy(webgl_config) ||
+			(pyTruthy(config["webGl:vendor"]) && pyTruthy(config["webGl:renderer"])),
+		Boolean(block_webgl),
+		() =>
+			utilsDeps.hostGpu(resolvedExecutable, headless, env, firefox_user_prefs),
+	);
+	if (coverCanvas) {
+		addCanvasPlaceholder(firefox_user_prefs);
+		LeakWarning.warn("canvas_noise", i_know_what_im_doing);
+	}
 
 	if (block_webgl) {
 		firefox_user_prefs["webgl.disabled"] = true;
@@ -1731,12 +2293,12 @@ export async function launchOptions({
 		// A pair the caller named, or the preset's own GPU, keeps its name and
 		// gets that device's recorded parameters. webglForGpu raises for a GPU
 		// fpgen has never seen: the caller asked for something that does not exist.
-		if (isTruthy(webgl_config)) {
+		if (pyTruthy(webgl_config)) {
 			const [vendor, renderer] = webgl_config as [string, string];
 			webglFp = await utilsDeps.webglForGpu(targetOs, vendor, renderer, seed());
 		} else if (
-			isTruthy(config["webGl:vendor"]) &&
-			isTruthy(config["webGl:renderer"])
+			pyTruthy(config["webGl:vendor"]) &&
+			pyTruthy(config["webGl:renderer"])
 		) {
 			webglFp = await utilsDeps.webglForGpu(
 				targetOs,
@@ -1744,6 +2306,9 @@ export async function launchOptions({
 				config["webGl:renderer"],
 				seed(),
 			);
+		} else if (host) {
+			// Claim the GPU the canvas really renders on.
+			webglFp = await utilsDeps.webglForGpu(targetOs, ...host, seed());
 		} else {
 			// Synthetic path: keep the GPU coherent with the screen fpgen already
 			// picked. Sampling the two independently yields pairs no real machine
@@ -1754,6 +2319,7 @@ export async function launchOptions({
 				config["screen.height"],
 				seed(),
 				config["navigator.hardwareConcurrency"],
+				config,
 			);
 		}
 		const enableWebgl2 = webglFp.webGl2Enabled;
@@ -1768,10 +2334,20 @@ export async function launchOptions({
 		});
 	}
 
+	// The CPU follows the GPU, so it is drawn once the GPU is final. A CPU the
+	// caller named that the GPU contradicts (a preset's, webgl_config's, the
+	// host's) is no machine at all.
+	if (cpu !== undefined && cpu !== null) {
+		const conflict = coherence.cpuConflict(config, targetOs);
+		if (conflict) throw new ValueError(`cpu=${pyRepr(cpu)}: ${conflict}`);
+	}
+	setCpuDefault(config, targetOs, salt);
+
 	// Every identity passes the whole-identity checks, whatever built it. The
 	// pools are sampled independently, so a machine that never existed can be
 	// assembled from parts that are each fine on their own. See coherence.ts.
-	const incoherent = coherence.apply(config, targetOs);
+	const incoherent = coherence.apply(config, targetOs, callerKeys);
+	warnKeptIncoherent(incoherent);
 	if (incoherent.length && debug) {
 		for (const violation of incoherent) {
 			console.log(
@@ -1779,6 +2355,50 @@ export async function launchOptions({
 			);
 		}
 	}
+
+	// The browser computes canvas, audio, Opus, wasm and NaNs as the claimed
+	// CPU does (cpu-identity.patch). A build without the patch ignores the pref
+	// and computes as the host does.
+	const cpuPref = cpuIdentityPref(config);
+	if (cpuPref && !("general.cpu_identity" in firefox_user_prefs)) {
+		firefox_user_prefs["general.cpu_identity"] = cpuPref;
+	}
+	if (
+		vpxRealtimeOnly(config, targetOs) &&
+		!("media.libvpx.realtime_only" in firefox_user_prefs)
+	) {
+		firefox_user_prefs["media.libvpx.realtime_only"] = true;
+	}
+
+	// Render at the claimed display scale, so (resolution) and the CSS geometry
+	// agree with devicePixelRatio as on the real machine (#933). That includes 1:
+	// on a HiDPI host the host's own scale would otherwise reach (resolution).
+	const dpr = Number(config["window.devicePixelRatio"]);
+	if (dpr && !("layout.css.devPixelsPerPx" in firefox_user_prefs)) {
+		firefox_user_prefs["layout.css.devPixelsPerPx"] = String(dpr);
+	}
+	if (headless === false && !virtual_display && screenCons) {
+		const fit = physicalScale(config, firefox_user_prefs);
+		for (const [axis, cap] of [
+			["Width", screenCons.maxWidth],
+			["Height", screenCons.maxHeight],
+		] as const) {
+			const size = config[`window.outer${axis}`];
+			if (cap && size && size * fit > cap) {
+				throw new Error(
+					`window.outer${axis} ${size} at display scale ${fit} needs ${size * fit} pixels, ` +
+						`but this monitor has ${cap}. Pass a smaller screen and window, or run headless.`,
+				);
+			}
+		}
+	}
+
+	setWebgpu(
+		firefox_user_prefs,
+		targetOs,
+		[config["webGl:vendor"], config["webGl:renderer"]],
+		host,
+	);
 
 	// Cache previous pages, requests, etc (uses more memory)
 	if (enable_cache) {
@@ -1795,29 +2415,17 @@ export async function launchOptions({
 	warnIfExecutablePredatesPlaywright(executable_path);
 	utilsDeps.validateConfig(config, executable_path);
 
+	// A SOCKS5 proxy's credentials go to Juggler, not through Playwright, which
+	// refuses them (socks5Auth).
+	const [launchProxy, proxyAuth] = socks5Auth(proxy);
+
 	// Prepare environment variables to pass to Camoufox
 	const envVars: EnvVars = {
 		...utilsDeps.getEnvVars(config, targetOs, executable_path),
 		...getPrefEnvVars(firefox_user_prefs),
+		...(proxyAuth ? proxyAuthEnv(proxyAuth) : {}),
 		...env,
 	};
-
-	// Prepare the executable path
-	let resolvedExecutable: string;
-	if (executable_path) {
-		resolvedExecutable = String(executable_path);
-	} else if (browser) {
-		// Select a specific installed browser version
-		const browserPath = await utilsDeps.findInstalledVersion(browser);
-		if (!browserPath) {
-			throw new Error(
-				`Browser version '${browser}' not found. Run \`camoufox list\` to see installed versions.`,
-			);
-		}
-		resolvedExecutable = utilsDeps.launchPath(browserPath);
-	} else {
-		resolvedExecutable = utilsDeps.launchPath();
-	}
 
 	const result: Record<string, any> = {
 		executablePath: resolvedExecutable,
@@ -1830,22 +2438,9 @@ export async function launchOptions({
 	// Only include proxy if it's set (Playwright validates this)
 	// https://github.com/coryking/camoufox/commit/1336e8e509e8c12a896a09d9ee51f131f739f106
 	// Thanks @coryking
-	if (proxy != null) {
-		result.proxy = proxy;
+	if (launchProxy != null) {
+		result.proxy = launchProxy;
 	}
 
 	return result;
-}
-
-/** Python truthiness for the option values launch_options() tests. */
-function isTruthy(value: unknown): boolean {
-	if (value === null || value === undefined || value === false) return false;
-	if (value === 0 || value === "" || Number.isNaN(value)) return false;
-	if (Array.isArray(value)) return value.length > 0;
-	if (typeof value === "object") return Object.keys(value as object).length > 0;
-	return true;
-}
-
-function isPlainObject(value: unknown): value is Record<string, any> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
