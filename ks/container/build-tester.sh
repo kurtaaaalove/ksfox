@@ -15,7 +15,8 @@ pip install -q -r ci/requirements.txt
 ( cd "$BT" && npm install --no-audit --no-fund --loglevel=error && pip install -q -r requirements.txt )
 python3 "$PIN"
 export CI_WORK_DIR=/work/dist/bt-$LABEL
-mkdir -p "$CI_WORK_DIR"
+# never leave a previous run's result behind: a run that produces nothing must fail the gate, not reuse old JSON
+rm -rf "$CI_WORK_DIR"; mkdir -p "$CI_WORK_DIR"
 set +e
 xvfb-run -a python3 -m ci.run_build_tester --binary "$BUNDLE/camoufox-bin"
 echo "build-tester exit=$?"

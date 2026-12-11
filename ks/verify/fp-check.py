@@ -21,6 +21,10 @@ def flat(o, p=''):
     else: yield p, json.dumps(o, ensure_ascii=False, sort_keys=True)
 runs = {n: dict(flat(json.load(open(f'{out}/{n}.json')))) for n in ('official-1', 'self-1', 'official-2', 'self-2')}
 fields = sorted(k for k in runs['official-1'] if k.startswith('fp.'))
+# fail closed: fp.html collects 86 fields; far fewer means the fixture did not load or run, and comparing
+# nothing with nothing must not PASS
+MIN_FIELDS = 80
+short = [n for n in runs if sum(k.startswith('fp.') for k in runs[n]) < MIN_FIELDS]
 noise, bad, ok = [], [], 0
 for k in fields:
     o1, o2, s1, s2 = (runs[n].get(k, '<missing>') for n in ('official-1', 'official-2', 'self-1', 'self-2'))
@@ -32,5 +36,6 @@ extra = sorted(k for k in runs['self-1'] if k.startswith('fp.') and k not in run
 for k in extra: bad.append(k); print(f'FAIL field only in candidate: {k}')
 print(f'fp fields={len(fields)} identical-in-all-4-runs={ok} per-session-noise={len(noise)} {noise} differing={len(bad)}')
 for n in ('official-1', 'self-1'): print(f'  {n}: {runs[n].get("version")} example="{runs[n].get("example.title")}" click={runs[n].get("clicked")}')
-print('fingerprint:', 'PASS' if not bad else 'FAIL')
-sys.exit(1 if bad else 0)
+for n in short: print(f'FAIL {n}: only {sum(k.startswith("fp.") for k in runs[n])} fp.* fields (< {MIN_FIELDS}): fixture did not run')
+print('fingerprint:', 'PASS' if not bad and not short else 'FAIL')
+sys.exit(1 if bad or short else 0)

@@ -86,7 +86,7 @@ step_stage() {
   rsync -a --delete --stats "$P/self/" "$VM:camoufox-selfbuild-candidate/" > "$RUN/rsync-candidate.txt" || return 1
   grep -E 'Total transferred file size|Literal data|Total file size' "$RUN/rsync-candidate.txt" | sed 's/^/  /'
   rsync -a --delete --checksum "$P/off/" "$VM:camoufox-official-ref/" || return 1      # pristine official, not ~/.cache
-  rsync -a "$KV/fp-compare.mjs" "$KV/ab-launch.mjs" "$KV/outbound-probe.sh" "$KV/runtime-check.mjs" "$KV/marker-check.py" "$VM:camoufox-selfbuild-verify/" &&
+  rsync -a "$KV/fp-compare.mjs" "$KV/ab-launch.mjs" "$KV/outbound-probe.sh" "$KV/runtime-check.mjs" "$KV/marker-check.py" "$KV/mozjar.py" "$VM:camoufox-selfbuild-verify/" &&
   rsync -a "$KV/fp.html" "$VM:camoufox-selfbuild-verify/www/"; }
 step_fingerprint() {
   vm_fixture_up || return 1; local d; d=$(vm_display) || return 1
@@ -103,7 +103,8 @@ step_deploy() {
     rm -f ~/camofox-selfbuild-svc/home/.cache/camoufox/{version.json,properties.json,fontconfig,camoufox-bin}
     sudo systemctl restart camofox-selfbuild
     for i in $(seq 40); do curl -sf -m 2 127.0.0.1:9376/health | grep -q "\"ok\":true" && break; sleep 1; done
-    systemctl is-active camofox-selfbuild; curl -s -m 5 127.0.0.1:9376/health; echo'; }
+    systemctl is-active camofox-selfbuild; curl -s -m 5 127.0.0.1:9376/health; echo
+    curl -sf -m 5 127.0.0.1:9376/health | grep -q "\"ok\":true" || { echo "health not ok after restart"; exit 1; }'; }
 step_vmcheck() {
   vm_fixture_up || return 1
   local u=ks-pipeline-$$ t out rc=0 d c

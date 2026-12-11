@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
 """Outbound destinations in a pcap (pure python; linktypes EN10MB/SLL/SLL2/RAW).
 usage: pcap-dests.py <file.pcap> [local-prefix ...]   (default local: 10. 127. 192.168. 172.16-31 fe80 ::1)
-Prints: per destination IP -> names (from DNS answers / TLS SNI), protocols/ports, first-seen; then the DNS qname set."""
+Prints: per destination IP -> names (from DNS answers / TLS SNI), protocols/ports, first-seen; then the DNS qname set.
+Last line: `# STATS: packets=N parse_errors=E truncated=T` (records read / records whose decoding raised / 1 if the
+file ends inside a record). Exit != 0 (message on stderr, nothing on stdout) when the file cannot be read, is not a
+classic pcap, or has a linktype this script does not decode: the caller must treat that as "nothing verified"."""
 import struct, sys, ipaddress, datetime, collections
+LINKTYPES = (1, 113, 276, 101, 12)          # EN10MB, LINUX_SLL, LINUX_SLL2, RAW, RAW (BSD)
 path = sys.argv[1]
-f = open(path, 'rb'); gh = f.read(24)
+try:
+    f = open(path, 'rb'); gh = f.read(24)
+except OSError as e: sys.exit(f'pcap-dests: cannot read {path}: {e}')
+if len(gh) < 24: sys.exit(f'pcap-dests: {path}: {len(gh)} bytes, shorter than a pcap global header')
 magic = struct.unpack('<I', gh[:4])[0]
-end = '<' if magic in (0xa1b2c3d4, 0xa1b23c4d) else '>'
+if magic in (0xa1b2c3d4, 0xa1b23c4d): end = '<'
+elif magic in (0xd4c3b2a1, 0x4d3cb2a1): end = '>'
+else: sys.exit(f'pcap-dests: {path}: magic {magic:#010x} is not a classic pcap (pcapng is not decoded)')
 linktype = struct.unpack(end + 'I', gh[20:24])[0]
+if linktype not in LINKTYPES: sys.exit(f'pcap-dests: {path}: linktype {linktype} unsupported')
 def is_local(ip):
     a = ipaddress.ip_address(ip)
     return a.is_private or a.is_loopback or a.is_link_local or a.is_multicast
@@ -51,35 +61,43 @@ def sni(p):
     except Exception: return None
 ip2name = collections.defaultdict(set); qnames = collections.Counter()
 dests = collections.OrderedDict()
-while True:
-    h = f.read(16)
-    if len(h) < 16: break
-    ts, tus, incl, orig = struct.unpack(end + 'IIII', h); d = f.read(incl)
+def packet(ts, d):
     if linktype == 1: proto = struct.unpack('>H', d[12:14])[0]; pl = d[14:]
     elif linktype == 113: proto = struct.unpack('>H', d[14:16])[0]; pl = d[16:]
     elif linktype == 276: proto = struct.unpack('>H', d[0:2])[0]; pl = d[20:]
-    elif linktype in (101, 12): proto = 0x0800 if d[0] >> 4 == 4 else 0x86dd; pl = d
-    else: sys.exit(f'linktype {linktype} unsupported')
+    else: proto = 0x0800 if d[0] >> 4 == 4 else 0x86dd; pl = d          # 101 / 12: raw IP
     if proto == 0x0800:
         ihl = (pl[0] & 0xf) * 4; l4 = pl[9]; src = str(ipaddress.IPv4Address(pl[12:16])); dst = str(ipaddress.IPv4Address(pl[16:20])); seg = pl[ihl:]
     elif proto == 0x86dd:
         l4 = pl[6]; src = str(ipaddress.IPv6Address(pl[8:24])); dst = str(ipaddress.IPv6Address(pl[24:40])); seg = pl[40:]
-    else: continue
-    if l4 not in (6, 17) or len(seg) < 8: continue
+    else: return                                                          # ARP etc.: not an error
+    if l4 not in (6, 17) or len(seg) < 8: return
     sp, dp = struct.unpack('>HH', seg[:4])
     if l4 == 17:
-        if 53 in (sp, dp): parse_dns(seg[8:], ip2name, qnames); continue
-        payload = seg[8:]; flags = None
+        if 53 in (sp, dp): parse_dns(seg[8:], ip2name, qnames); return
+        payload = seg[8:]
     else:
-        off = (seg[12] >> 4) * 4; flags = seg[13]; payload = seg[off:]
-    if is_local(dst) or is_local(src) and not is_local(dst) is False: pass
-    if is_local(dst): continue
-    key = dst
-    e = dests.setdefault(key, {'first': datetime.datetime.fromtimestamp(ts).strftime('%H:%M:%S'), 'ports': set(), 'sni': set(), 'pkts': 0})
+        off = (seg[12] >> 4) * 4; payload = seg[off:]
+    if is_local(dst): return
+    e = dests.setdefault(dst, {'first': datetime.datetime.fromtimestamp(ts).strftime('%H:%M:%S'), 'ports': set(), 'sni': set(), 'pkts': 0})
     e['ports'].add(('tcp' if l4 == 6 else 'udp') + f'/{dp}'); e['pkts'] += 1
     if l4 == 6 and payload:
         s = sni(payload)
         if s: e['sni'].add(s)
+npkt = nerr = truncated = 0; first_err = None
+while True:
+    h = f.read(16)
+    if not h: break
+    if len(h) < 16: truncated = 1; break
+    ts, tus, incl, orig = struct.unpack(end + 'IIII', h)
+    if incl > 1 << 24: truncated = 1; break        # garbage record length: the rest of the file cannot be framed
+    d = f.read(incl)
+    if len(d) < incl: truncated = 1; break
+    npkt += 1
+    try: packet(ts, d)
+    except (IndexError, struct.error, ValueError, UnicodeError) as e:
+        nerr += 1; first_err = first_err or f'record {npkt}: {type(e).__name__}: {e}'
+if first_err: print(f'pcap-dests: {nerr} record(s) failed to decode, first: {first_err}', file=sys.stderr)
 print(f'# {path}  linktype={linktype}')
 names = set()
 for ip, e in dests.items():
@@ -88,3 +106,4 @@ for ip, e in dests.items():
     print(f"{e['first']}  {ip:<40} {','.join(sorted(e['ports'])):<16} pkts={e['pkts']:<5} {' '.join(nm) or '(no DNS/SNI name)'}")
 print('# DNS qnames asked:', ' '.join(sorted(qnames)))
 print('# DEST-NAMES:', ' '.join(sorted(names)))
+print(f'# STATS: packets={npkt} parse_errors={nerr} truncated={truncated}')

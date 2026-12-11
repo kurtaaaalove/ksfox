@@ -25,6 +25,10 @@ print(f"official : grade {a['overallGrade']} {a['totalPassed']}/{a['totalChecks'
 print(f"candidate: grade {b['overallGrade']} {b['totalPassed']}/{b['totalChecks']} failures={len(fb)}")
 for x in sorted(fa - fb): print('  fixed in candidate :', x)
 for x in sorted(fb - fa): print('  NEW failure        :', x)
-same = (a['overallGrade'], a['totalPassed'], a['totalChecks']) == (b['overallGrade'], b['totalPassed'], b['totalChecks']) and fa == fb
+# fail closed: two empty / launch-failed results are "the same" but verified nothing
+empty = [n for n, d in (('official', a), ('candidate', b)) if not d.get('totalChecks') or not d.get('profiles')]
+for n in empty: print(f'  {n}: no checks / no profiles ran')
+if len(a.get('profiles', [])) != len(b.get('profiles', [])): empty.append('profile count differs')
+same = not empty and (a['overallGrade'], a['totalPassed'], a['totalChecks']) == (b['overallGrade'], b['totalPassed'], b['totalChecks']) and fa == fb
 print('build-tester:', 'SAME (grade, score, failure set)' if same else 'DIFFERENT')
 sys.exit(0 if same else 1)
