@@ -5,8 +5,10 @@
 # Isolation: user namespace (container root != host root), only work/ subdirs bound rw (nosuid,nodev),
 # the git repo bound read-only, logs written by systemd to /var/log/cfbuild (outside the container's view),
 # NoNewPrivileges. Override sudo with SUDO=... (e.g. a wrapper that supplies the password).
-# KS_BUILD_DATE=YYYYMMDDhhmmss pins the BuildID (MOZ_BUILD_DATE). The appBuildID is sent to aus5.mozilla.org in
-# the GMP update URL, so for a base rebuild use the official application.ini BuildID (e.g. 20261006020805).
+# KS_BUILD_DATE=YYYYMMDDhhmmss pins the BuildID (MOZ_BUILD_DATE) compiled into the binaries. The runtime appBuildID
+# (compiled into the main binary) is sent to aus5.mozilla.org in the GMP update URL, so use the official's compiled
+# value: ks/verify/official-buildids.py <official.zip> prints it (KS_BUILD_DATE) and, for the package stage, the
+# official ini values (KS_INI_BUILDID_APP / KS_INI_BUILDID_PLATFORM; from v159 they differ from the compiled one).
 set -euo pipefail
 B=${B:-/home/kurt/camoufox-build}; W=$B/work; REPO=${KS_REPO:-$B/camoufox}; SUDO=${SUDO:-sudo}
 # KS_REPO=<git worktree>  build another checkout (e.g. an upstream-upgrade trial); KS_WORK_CAMOUFOX=$W/<dir> gives it
@@ -42,4 +44,5 @@ exec $SUDO systemd-run --unit="$UNIT" --collect "${WAIT[@]}" "${LOGWAIT[@]}" --d
     --user=builder --chdir=/work/camoufox --setenv=HOME=/home/builder \
     --setenv=KS_JOBS="$(cat $B/state/jobs 2>/dev/null || echo 12)" --setenv=KS_TAG="${KS_TAG:-$(cat "$REPO/ks/upstream-tag")}" \
     --setenv=MOZ_BUILD_DATE="${KS_BUILD_DATE:-}" --setenv=KS_TARGET="$KS_TARGET" \
+    --setenv=KS_INI_BUILDID_APP="${KS_INI_BUILDID_APP:-}" --setenv=KS_INI_BUILDID_PLATFORM="${KS_INI_BUILDID_PLATFORM:-}" \
     "${CMD[@]}"

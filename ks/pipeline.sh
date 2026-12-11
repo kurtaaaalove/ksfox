@@ -8,8 +8,8 @@
 #   ks/pipeline.sh --no-deploy        stop after the verification steps
 # steps: build package bundle buildtester stage fingerprint outbound deploy vmcheck
 #
-#   build        kspatch (patches/ks stack) + incremental `mach build`, BuildID pinned to the official one
-#   package      make package-linux -> work/dist/ks-main-<ver>-<stamp>.zip (+ unpacked bundle-ks for build-tester)
+#   build        kspatch (patches/ks stack) + incremental `mach build`, MOZ_BUILD_DATE = the official binaries' BuildID
+#   package      make package-linux + official ini BuildIDs -> work/dist/ks-main-<ver>-<stamp>.zip (+ unpacked bundle-ks for build-tester)
 #   bundle       bundle-diff.sh + bundle-check.py vs the official zip (file list, configs, fonts, omni.ja, BuildID, ELF)
 #   buildtester  upstream build-tester (8 profiles) in the container; grade/score/failure set == official
 #   stage        rsync the bundle to VM ~/camoufox-selfbuild-candidate (+ pristine official ref, test scripts)
@@ -30,7 +30,18 @@ OFFZIP=${KS_OFFICIAL_ZIP:-$B/official/camoufox-$VR-lin.x86_64.zip}
 BASELINE=${KS_OUTBOUND_BASELINE:-$KV/outbound-baseline-${V%%.*}.txt}
 PROBE_SECS=${KS_PROBE_SECS:-180}
 P=$B/pipeline; mkdir -p "$P"; HS=$B/host-stage; mkdir -p -m 700 "$HS"; RUN=$B/runs/pipeline-$(date +%Y%m%d-%H%M%S); mkdir -p "$RUN"
-export KS_BUILD_DATE=${KS_BUILD_DATE:-$(unzip -p "$OFFZIP" application.ini | sed -n 's/^BuildID=//p' | tr -d '\r')}
+# BuildIDs from the official zip: KS_BUILD_DATE = compiled into its binaries (the build's MOZ_BUILD_DATE),
+# KS_INI_BUILDID_APP / _PLATFORM = its application.ini / platform.ini (set in the package step). From v159 they
+# differ (ks/verify/official-buildids.py). Each can be overridden from the environment; unreadable = stop.
+BIDS=$(python3 -I "$KV/official-buildids.py" "$OFFZIP") || { echo "cannot read the BuildIDs from $OFFZIP"; exit 1; }
+for kv in $BIDS; do
+  k=${kv%%=*}; v=${kv#*=}
+  case "$k" in KS_BUILD_DATE|KS_INI_BUILDID_APP|KS_INI_BUILDID_PLATFORM) ;; *) echo "unexpected $kv"; exit 1 ;; esac
+  [ -n "${!k:-}" ] || printf -v "$k" '%s' "$v"
+done
+for k in KS_BUILD_DATE KS_INI_BUILDID_APP KS_INI_BUILDID_PLATFORM; do
+  [[ "${!k:-}" =~ ^20[0-9]{12}$ ]] || { echo "bad $k='${!k:-}'"; exit 1; }; export "${k?}"
+done
 STEPS=(build package bundle buildtester stage fingerprint outbound deploy vmcheck)
 FROM=build; ONLY=; NODEPLOY=
 while [ $# -gt 0 ]; do case $1 in
@@ -57,7 +68,7 @@ vm_display() { local d; d=$(ssh "$VM" 'for d in $(seq 177 199); do [ -e /tmp/.X$
 
 step_build() {
   local o; o=$(stat -c %s /var/log/cfbuild/cfbuild-build.log 2>/dev/null || echo 0)
-  echo "KS_BUILD_DATE=$KS_BUILD_DATE  stack: $(cd "$PK" 2>/dev/null && ls zz-ks-*.patch 2>/dev/null | paste -sd' ')"
+  echo "KS_BUILD_DATE=$KS_BUILD_DATE (ini: application $KS_INI_BUILDID_APP, platform $KS_INI_BUILDID_PLATFORM)  stack: $(cd "$PK" 2>/dev/null && ls zz-ks-*.patch 2>/dev/null | paste -sd' ')"
   CFWAIT=1 "$CFRUN" build; local rc=$?; cflog cfbuild-build "$o" "$RUN/cfbuild-build.log"; return $rc; }
 step_package() {
   local o rc z; o=$(stat -c %s /var/log/cfbuild/cfbuild-package.log 2>/dev/null || echo 0)

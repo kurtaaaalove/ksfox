@@ -2,8 +2,9 @@
 # start|stop the 9378 TEST instance of ~/ksfox (never touches the launchd 9377 one).
 # usage: run9378.sh start <self|official> [label]   |   run9378.sh stop
 # start: points the test HOME's camoufox cache at the chosen Camoufox.app, MOZ_LOG host resolution to a file.
+# The engines are the ones setup-engine.sh recorded in $TH/engine-<self|official>; none recorded = refuse to start.
 set -uo pipefail
-E=$HOME/engines/ksfox-156.0.1-beta.36; TH=$HOME/engines/ksfox-test-home; ST=$HOME/engines/ksfox-test-state
+TH=$HOME/engines/ksfox-test-home; ST=$HOME/engines/ksfox-test-state
 C=$TH/Library/Caches/camoufox; PIDF=$ST/ksfox.pid
 # bind ONLY the Tailscale IP, never 0.0.0.0: the Mac mini sits on a home LAN with the macOS firewall off
 TSIP=${KSFOX_TEST_IP:-100.106.157.19}
@@ -17,8 +18,11 @@ case "${1:-}" in
   stop) stop ;;
   start)
     stop >/dev/null
-    case "$2" in self) APP=$E/Camoufox.app ;; official) APP=$HOME/Library/Caches/camoufox/Camoufox.app ;; *) echo "self|official"; exit 2 ;; esac
-    L=${3:-$2}; mkdir -p "$ST/profiles" "$ST/tmp" "$ST/logs" "$C"; ln -sfn "$APP" "$C/Camoufox.app"; echo '{"version":"156.0.1","release":"beta.36"}' > "$C/version.json"
+    case "$2" in self|official) ;; *) echo "self|official"; exit 2 ;; esac
+    E=$(cat "$TH/engine-$2" 2>/dev/null); APP=$E/Camoufox.app
+    [ -n "$E" ] && [ -x "$APP/Contents/MacOS/camoufox" ] && [ -s "$E/version.json" ] ||
+      { echo "no $2 engine recorded in $TH/engine-$2: run setup-engine.sh <zip> <sha256> $2 first"; exit 1; }
+    L=${3:-$2}; mkdir -p "$ST/profiles" "$ST/tmp" "$ST/logs" "$C"; ln -sfn "$APP" "$C/Camoufox.app"; cp "$E/version.json" "$C/version.json"
     rm -rf "$ST/tmp/"* "$ST/profiles/"*
     cd "$HOME/ksfox" || exit 1
     ( exec env -i HOME="$TH" PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin NODE_ENV=production \

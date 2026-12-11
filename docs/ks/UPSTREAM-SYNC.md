@@ -155,4 +155,12 @@ which side it comes from (the per-connection SNI/ECH dump used for that is in th
 - The release zip bundles uBlock Origin (`addons/UBO/`, pinned in `browser/scripts/data/ubo.json`, downloaded from AMO
   by `package.py` and sha256-checked). Launchers that load add-ons from their own cache (camoufox-js 0.10.x on the
   VM) keep loading the cached copy.
-- `application.ini` and `platform.ini` carry the same BuildID in the official 159 zip (156 had two).
+- BuildIDs: the official 159 binaries carry an earlier BuildID than its ini files (Linux: compiled 20261122212527,
+  both ini 20261122224543; mac: 20261122212729 / application.ini 20261122231613 / platform.ini 20261122231555).
+  Its `mach build` regenerates `buildid.h` (FORCE) at the start (compiled into the binaries) and again at the end
+  (re-preprocesses platform.ini, AppConstants, application.ini; nothing is relinked), and the release CI does not
+  set `MOZ_BUILD_DATE`. The runtime `appBuildID` (aus5 GMP update URL) is the compiled one. `ks/pipeline.sh` takes
+  all three from the official zip (`ks/verify/official-buildids.py`): `KS_BUILD_DATE` = compiled value
+  (`MOZ_BUILD_DATE`), the ini values are written into the zip in the package stage
+  (`ks/container/set-ini-buildid.py`). bundle-check FAILs on any difference in either. Pinning `KS_BUILD_DATE` to
+  application.ini, as up to 156, is wrong from 159 (the first ks 159 Linux build did that and needs a rebuild).

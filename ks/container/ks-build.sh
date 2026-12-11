@@ -85,6 +85,15 @@ build() {
 package() {
   ts package start
   make package-"$KT" arch="$KA"
+  # v159+: the official's ini files carry a later BuildID than its binaries (ks/verify/official-buildids.py);
+  # cfrun passes the official ini values, set-ini-buildid.py writes them into the zip (only those two members).
+  # Unset = left as built, and bundle-check then FAILs on the ini files (they must equal the official's).
+  if [ -n "${KS_INI_BUILDID_APP:-}${KS_INI_BUILDID_PLATFORM:-}" ]; then
+    python3 /opt/ks/set-ini-buildid.py camoufox-*-"${KT:0:3}.$KA".zip "${KS_INI_BUILDID_APP:?}" "${KS_INI_BUILDID_PLATFORM:?}"
+    ts package "ini BuildID application.ini=$KS_INI_BUILDID_APP platform.ini=$KS_INI_BUILDID_PLATFORM"
+  else
+    ts package "ini BuildID left as built (KS_INI_BUILDID_APP / KS_INI_BUILDID_PLATFORM unset)"
+  fi
   mkdir -p /work/dist && mv -v camoufox-*-"${KT:0:3}.$KA".zip /work/dist/
   ts package end
 }
