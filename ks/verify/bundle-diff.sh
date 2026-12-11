@@ -36,11 +36,12 @@ diff -r -q "$W/off/fontconfig" "$W/self/fontconfig" && echo "fontconfig IDENTICA
 diff -q "$W/off.fonts" "$W/self.fonts" >/dev/null && echo "fonts IDENTICAL ($(wc -l < $W/off.fonts) files)" || { echo "fonts DIFFER"; diff "$W/off.fonts" "$W/self.fonts" | head; }
 echo "## omni.ja / browser/omni.ja entry lists (content of JS/resources)"
 for o in omni.ja browser/omni.ja; do
-  python3 - "$W/off/$o" "$W/self/$o" "$o" <<'PY'
-import sys, zipfile, hashlib
+  python3 - "$W/off/$o" "$W/self/$o" "$o" "$(cd "$(dirname "$0")" && pwd)" <<'PY'
+import sys, hashlib
+sys.path.insert(0, sys.argv[4]); from mozjar import open_jar   # v159+ optimized jars
 a, b, name = sys.argv[1:4]
 def entries(p):
-    z = zipfile.ZipFile(p); return {i.filename: hashlib.sha256(z.read(i)).hexdigest() for i in z.infolist()}
+    z = open_jar(p); return {i.filename: hashlib.sha256(z.read(i)).hexdigest() for i in z.infolist()}
 ea, eb = entries(a), entries(b)
 only_a = sorted(set(ea) - set(eb)); only_b = sorted(set(eb) - set(ea))
 changed = sorted(k for k in set(ea) & set(eb) if ea[k] != eb[k])

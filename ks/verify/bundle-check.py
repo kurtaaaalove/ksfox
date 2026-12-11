@@ -14,6 +14,8 @@ PASS requires:
 ELF files are reported (identical / BuildID strings), and with --prev compared with the previous candidate,
 which shows whether a patch touched native code at all."""
 import argparse, difflib, hashlib, os, re, sys, zipfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mozjar import open_jar     # v159+ omni.ja is a Mozilla optimized jar (MOZILLA_OFFICIAL)
 
 ap = argparse.ArgumentParser()
 ap.add_argument('off'); ap.add_argument('cand'); ap.add_argument('patches')
@@ -89,7 +91,7 @@ def norm(t):
     return [l for l in t.splitlines() if 'ks-build' not in l]
 appconst = {}
 for om in ('omni.ja', 'browser/omni.ja'):
-    zo, zc = zipfile.ZipFile(os.path.join(a.off, om)), zipfile.ZipFile(os.path.join(a.cand, om))
+    zo, zc = open_jar(os.path.join(a.off, om)), open_jar(os.path.join(a.cand, om))
     eo = {i.filename: zo.read(i) for i in zo.infolist()}; ec = {i.filename: zc.read(i) for i in zc.infolist()}
     if set(eo) != set(ec): FAIL(f'{om}: entry list differs (+{len(set(ec)-set(eo))} -{len(set(eo)-set(ec))})')
     diff = sorted(k for k in set(eo) & set(ec) if eo[k] != ec[k])
