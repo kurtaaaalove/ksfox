@@ -44,7 +44,7 @@ to see which patches changed. A Firefox major-version bump means a long rebuild 
 ```bash
 COMMIT=$(python3 -c 'import json;print(json.load(open("/tmp/manifest.json"))["commit"])')
 git switch -c ks/base-${TAG#v} $COMMIT
-git checkout ks/base-156.0.1-beta.36 -- docs/ks ks ks.mk     # carry the ks tooling over
+git checkout ks/main -- docs/ks ks ks.mk     # carry the (newest) ks tooling over
 git commit -m "ks: tooling on ${TAG}"
 make -f ks.mk ks-verify-manifest KS_TAG=$TAG    # must print digest MATCH
 ```
@@ -79,7 +79,9 @@ A rejected upstream patch means upstream itself is broken for that tag (should n
 
 ## 4. Rebuild
 
-Pin rustc to the version the official release used (read it from the release's `about:buildconfig`, see
+From v159 there is nothing to pin: upstream's `scripts/patch.py` installs the Rust Mozilla builds that Firefox
+with (1.95.0 for 159) and writes `RUSTUP_TOOLCHAIN` into the mozconfig (the `rustc=` in the `@@KS [sync]` log line is
+only the container default). Up to v156: pin rustc to the version the official release used (read it from the release's `about:buildconfig`, see
 `ks/verify/README.md`): `CFCMD='. ~/.cargo/env; rustup toolchain install <ver> --profile minimal; rustup default <ver>' ks/container/cfrun shell`.
 
 From the host (see `ks/container/README.md`; each stage runs in the userns build container):
@@ -106,3 +108,43 @@ the VM deploy is `ks/pipeline.sh`.
 4. Outbound connections during startup must not include any destination the official build does not contact.
 
 Only after 1-4 pass does a bundle replace the official one.
+
+## 6. Per-version baselines (before `ks/pipeline.sh` on a new tag)
+
+The gates compare the candidate with the OFFICIAL bundle of the same tag, so a new tag needs its own baselines first
+(v159 run, 2026-12-11; commands as run on ksic, `B=/home/kurt/camoufox-build`):
+
+```bash
+TAG=$(cat ks/upstream-tag); VR=${TAG#v}
+# official zip, checked against the asset digest GitHub records
+curl -fSL -o $B/official/camoufox-$VR-lin.x86_64.zip https://github.com/daijro/camoufox/releases/download/$TAG/camoufox-$VR-lin.x86_64.zip
+gh api repos/daijro/camoufox/releases/tags/$TAG -q ".assets[] | select(.name==\"camoufox-$VR-lin.x86_64.zip\") | .digest"
+sha256sum $B/official/camoufox-$VR-lin.x86_64.zip            # must equal the digest above
+# official build-tester result (the buildtester step compares against /work/dist/bt-official)
+$B/bin/ssudo install -o 492897256 -g 492897256 -m 644 $B/official/camoufox-$VR-lin.x86_64.zip $B/work/dist/official-$VR-lin.x86_64.zip
+CFCMD="set -e; cd /work/dist; mkdir bundle-official-$VR; cd bundle-official-$VR; LANG=C.UTF-8 unzip -q ../official-$VR-lin.x86_64.zip || [ \$? -le 1 ]; /opt/ks/build-tester.sh official /work/dist/bundle-official-$VR" $B/bin/cfrun shell
+# official outbound baseline: unpack the official (bundle-diff.sh does the same, keyed by the zip), push it to the
+# VM's pristine official ref, probe it, compare with the previous baseline using the official's exe path
+python3 ks/verify/safe-unzip.py $B/official/camoufox-$VR-lin.x86_64.zip $B/pipeline/off     # after moving the old off/ aside
+rsync -a --delete --checksum $B/pipeline/off/ crawler:camoufox-official-ref/
+ssh crawler "cd ~/camoufox-selfbuild-verify && bash outbound-probe.sh official-$VR ~/camoufox-official-ref 180"
+rsync -rt "crawler:camoufox-selfbuild-verify/probe/official-$VR.*" <evidence>/
+python3 ks/verify/outbound-check.py <evidence>/official-$VR.pcap <evidence>/official-$VR.ss ks/verify/outbound-baseline-<prev>.txt camoufox-official-ref
+# -> new names (FAIL/WARN lines) are what the official itself now contacts: review them, then write
+#    ks/verify/outbound-baseline-<major>.txt (the pipeline picks the file by Firefox major version)
+```
+
+## 7. What changed with v159 (first upgrade across the `browser/` move, 2026-12-11)
+
+- `make dir` now also downloads Mozilla's PGO profile for the Firefox version (Taskcluster artifact, sha256 pinned in
+  `browser/scripts/data/pgo-profiles.json`, cached in `~/.mozbuild/camoufox-pgo/`) and installs Mozilla's Rust.
+  `base.mozconfig` builds with `--enable-profile-use=cross` and full cross-language LTO on x86_64 Linux: every build,
+  incremental ones included, relinks libxul through LTO.
+- The build sets `MOZILLA_OFFICIAL=1`: omni.ja is a Mozilla optimized jar (central directory first). Python's zipfile
+  cannot open it; `ks/verify/mozjar.py` does (bundle-check, bundle-diff, marker-check use it).
+- `scripts/verify-fonts.py` imports the camoufox python package: `ks-build.sh prepare` runs it from the build venv
+  with `python/` installed editable (upstream CI does `pip install -e ../python`).
+- The release zip bundles uBlock Origin (`addons/UBO/`, pinned in `browser/scripts/data/ubo.json`, downloaded from AMO
+  by `package.py` and sha256-checked). Launchers that load add-ons from their own cache (camoufox-js 0.10.x on the
+  VM) keep loading the cached copy.
+- `application.ini` and `platform.ini` carry the same BuildID in the official 159 zip (156 had two).
