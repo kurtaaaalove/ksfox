@@ -25,6 +25,8 @@ diff "$W/off.list" "$W/self.list" && echo "file list IDENTICAL"
 echo "## text/config files (must be identical)"
 for f in properties.json camoufox.cfg distribution/policies.json chrome.css \
          application.ini platform.ini dependentlibs.list; do
+  # v159 ships neither distribution/policies.json nor chrome.css: absent from both is not a difference
+  if [ ! -e "$W/off/$f" ] && [ ! -e "$W/self/$f" ]; then echo "ABSENT-IN-BOTH $f"; continue; fi
   if cmp -s "$W/off/$f" "$W/self/$f"; then echo "SAME $f"; else echo "DIFF $f"; diff <(cat "$W/off/$f" 2>/dev/null) <(cat "$W/self/$f" 2>/dev/null) | head -8; fi
 done
 echo "## every non-ELF file outside omni.ja (sha256)"
