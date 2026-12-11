@@ -139,6 +139,21 @@ step_vmcheck() {
     [ ${PIPESTATUS[0]} -eq 0 ] || rc=1; fi
   return $rc; }
 
+# The crawler VM (4 GB) runs scheduled jobs at KS_VM_BUSY (local HH:MM). A VM step does not START from 15 min before
+# to 10 min after one of them, and waits for KS_VM_MIN_AVAIL_MB of MemAvailable on the VM; after KS_VM_WAIT_MAX
+# minutes of waiting the step fails (an unattended run must not push a browser onto a busy VM).
+KS_VM_BUSY=${KS_VM_BUSY:-12:15 18:15 21:00}; KS_VM_MIN_AVAIL_MB=${KS_VM_MIN_AVAIL_MB:-1200}; KS_VM_WAIT_MAX=${KS_VM_WAIT_MAX:-60}
+vm_busy() { local now t m d; now=$(( 10#$(date +%H) * 60 + 10#$(date +%M) ))
+  for t in $KS_VM_BUSY; do m=$(( 10#${t%:*} * 60 + 10#${t#*:} )); d=$(( m - now ))
+    [ $d -le 15 ] && [ $d -ge -10 ] && { echo "scheduled VM job at $t"; return 0; }; done; return 1; }
+vm_gate() { local w0=$(date +%s) why avail
+  while :; do
+    why=$(vm_busy) || { avail=$(ssh "$VM" "awk '/^MemAvailable:/{print int(\$2/1024)}' /proc/meminfo")
+                        [[ $avail =~ ^[0-9]+$ ]] && [ "$avail" -ge "$KS_VM_MIN_AVAIL_MB" ] && { echo "  VM gate: MemAvailable ${avail} MB, no scheduled job near"; return 0; }
+                        why="VM MemAvailable ${avail:-?} MB < $KS_VM_MIN_AVAIL_MB"; }
+    [ $(( $(date +%s) - w0 )) -ge $(( KS_VM_WAIT_MAX * 60 )) ] && { echo "  VM gate: gave up after $KS_VM_WAIT_MAX min ($why)"; return 1; }
+    echo "  VM gate: waiting ($why) $(date +%T)"; sleep 60; done; }
+
 trap vm_fixture_down EXIT
 started=; total0=$(date +%s)
 printf '%-12s %8s  %s\n' step seconds result > "$RUN/summary.txt"
@@ -146,7 +161,11 @@ for s in "${STEPS[@]}"; do
   [ "$s" = "$FROM" ] && started=1; [ -n "$started" ] || continue
   [ -n "$ONLY" ] && [ "$s" != "$ONLY" ] && continue
   [ -n "$NODEPLOY" ] && [[ $s == deploy || $s == vmcheck ]] && continue
-  echo "=== [$s] $(date '+%F %T')"; t0=$(date +%s)
+  echo "=== [$s] $(date '+%F %T')"
+  if [[ " stage fingerprint outbound deploy vmcheck " == *" $s "* ]] && ! vm_gate; then
+    printf '%-12s %8s  %s\n' "$s" 0 "FAILED (VM gate)" >> "$RUN/summary.txt"; cat "$RUN/summary.txt"
+    echo "PIPELINE STOPPED before step '$s' (VM busy / low memory). Resume: ks/pipeline.sh --from $s"; exit 1; fi
+  t0=$(date +%s)
   "step_$s" 2>&1 | tee "$RUN/$s.out"; rc=${PIPESTATUS[0]}; dt=$(( $(date +%s) - t0 ))
   printf '%-12s %8s  %s\n' "$s" "$dt" "$([ $rc -eq 0 ] && echo ok || echo "FAILED rc=$rc")" >> "$RUN/summary.txt"
   if [ $rc -ne 0 ]; then cat "$RUN/summary.txt"; echo "PIPELINE STOPPED at step '$s' (rc=$rc). Log: $RUN/$s.out"; exit 1; fi
