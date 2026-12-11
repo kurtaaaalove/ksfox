@@ -51,9 +51,21 @@ apply() {
   ts patch start;      make dir;            ts patch end      # apply patches/**/*.patch incl. patches/ks (fails on any .rej)
   ks_record_all                                               # scripts/patch.py applied the ks stack too
 }
+verify_fonts() {
+  # v159+: verify-fonts.py imports the camoufox python package (upstream CI runs `pip install -e ../python` first).
+  # The builder has no root and the system python is externally managed -> the same venv build-tester.sh uses.
+  if grep -q '^from camoufox' scripts/verify-fonts.py; then
+    local V=/work/camoufox/.ks-venv
+    [ -x $V/bin/python ] || python3 -m venv $V
+    $V/bin/pip install -q -e /work/camoufox/python
+    $V/bin/python scripts/verify-fonts.py
+  else
+    python3 scripts/verify-fonts.py
+  fi
+}
 prepare() {
   ccache -M 20G >/dev/null
-  ts fonts start;      make fonts-extract;  python3 scripts/verify-fonts.py; ts fonts end
+  ts fonts start;      make fonts-extract;  verify_fonts; ts fonts end
   apply
   ts bootstrap start;  make mozbootstrap;   ts bootstrap end  # Taskcluster toolchains -> ~/.mozbuild
   if [ "$KT" = macos ]; then                                  # = multibuild.py for a macos target

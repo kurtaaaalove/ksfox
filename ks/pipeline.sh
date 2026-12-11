@@ -63,9 +63,10 @@ step_package() {
   local o rc z; o=$(stat -c %s /var/log/cfbuild/cfbuild-package.log 2>/dev/null || echo 0)
   CFWAIT=1 "$CFRUN" package; rc=$?; cflog cfbuild-package "$o" "$RUN/cfbuild-package.log"; [ $rc -eq 0 ] || return $rc
   z=ks-main-$VR-$(date +%m%d-%H%M).zip
-  CFCMD="set -e; cd /work/dist; mv camoufox-$VR-lin.x86_64.zip $z; ls -1t ks-main-*.zip | tail -n +3 | xargs -r rm -v
+  CFCMD="set -e; cd /work/dist; mv camoufox-$VR-lin.x86_64.zip $z; ls -1t ks-main-$VR-[0-9]*.zip | tail -n +3 | xargs -r rm -v
          rm -rf bundle-ks; mkdir bundle-ks; cd bundle-ks; LANG=C.UTF-8 unzip -q ../$z || [ \$? -le 1 ]" "$CFRUN" shell || return 1
-  find "$HS" -maxdepth 1 -name 'ks-main-*.zip' -delete
+  # only this version's Linux zips are rotated: the previous version's (rollback) and mac zips are kept
+  find "$HS" -maxdepth 1 -name "ks-main-$VR-[0-9]*.zip" -delete
   hostcopy "dist/$z" "$z" $((4 << 30)) || return 1; echo "$z" > "$P/last-zip"; ls -la "$HS/$z"; }
 step_bundle() {
   local zip=$HS/$(cat "$P/last-zip")     # host-only copy made in step package
